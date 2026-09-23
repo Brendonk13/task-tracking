@@ -129,8 +129,10 @@ curl -s -X POST $API/tickets/$TID/needs-human-eyes -H 'Content-Type: application
 
 ## Crons
 
-The tracker also pulls work in on its own. One **cron run** is one pass over the outside
-world, recorded as a `CronRun` row. A pass does four steps, always in this order:
+The tracker also pulls work in on its own. One **cron run** is recorded as a `CronRun` row,
+and a run is one of two kinds: a `pass` over the outside world, every fifteen minutes, and
+an `explain_diffs` run, every minute, that keeps explanations of marked PRs current (see
+"Explaining PR diffs"). A pass does four steps, always in this order:
 
 1. **Import Linear tickets.** Issues assigned to `LINEAR_ASSIGNEE_EMAIL` and in Todo (Linear
    state type `unstarted`) become tickets, with their identifier, priority, URL, project,
@@ -167,6 +169,49 @@ and writes a `cron_error` alert naming the variables; a step that raises writes 
 still ends `finished`, with a `summary` like `2 tickets, 1 brief, 3 pull requests, 1
 triage` counting only the steps that actually ran.
 
+### Explaining PR diffs
+
+A person marks a PR on the ticket page with an explain-diff interval in minutes. An
+`explain_diffs` run has one step, `explain pull request diffs`. For each open PR whose
+interval has run out since it was last checked, the step does this:
+
+1. It asks `gh pr view` for the PR now, because the row can be fifteen minutes old. The
+   answer replaces the row's `head_sha`, `state` and `last_pushed_at`, and the PR is
+   marked checked, so it waits out its interval again.
+2. If the PR is no longer open, it stops. A merged or closed PR is not due again.
+3. If the PR already has an explanation of its current `head_sha`, it stops. This is what
+   makes the run idempotent: a session starts only when the branch moved. An unchanged
+   head costs one `gh pr view` per interval and nothing more.
+4. Otherwise it starts a headless `/explain-diff-html` session (`diff_explanation`, opus,
+   medium effort) in the checkout for the PR's repo. The prompt names the PR, the branch
+   and the head, tells the session to `git fetch origin <branch>` and read with `git show`
+   or `gh pr diff` (never check out), and names the one file to write:
+   `<CRON_WORK_DIR>/explanations/<YYYY-MM-DD>-explanation-<owner>-<repo>-pr<N>-<session id>.html`.
+   The skill requires the date prefix.
+5. When the session finishes, the PR gets one `DiffExplanation` row with the path and the
+   head the session was pointed at. That head is read before the session starts, so a push
+   that lands during the run does not look explained. A later explanation replaces the row.
+   `GET /api/pull-requests/{id}/explanation` serves the HTML.
+
+A failed session writes a `cron_error` alert naming the PR and leaves the old explanation
+as it was. Its head still differs from the PR's, so the next due check tries again. A PR
+that `gh` cannot describe writes a `cron_error` alert for that PR only; the other PRs still
+run. A PR whose repo has no `REPO_DIRS` entry is not checked and writes a `cron_error`
+alert naming the missing checkout. When the step cannot run at all (a blank `CLAUDE_BIN`
+or `CRON_WORK_DIR`, or a `REPO_DIRS` path that is not a directory), the run writes the
+usual `Skipped ...` alert. In each of these cases the PR is marked checked, so the alert
+repeats once per interval, not once per minute. The run shares
+`CRON_MAX_SESSIONS_PER_RUN` like a pass does; a PR that does not fit is not checked, so it
+stays due and the next minute's run takes it first.
+
+`POST /api/crons/explain-diffs/run` answers `204` and records no run when no PR is due, so
+the run history does not fill with one row per minute.
+
+**Last push.** GitHub no longer reports when a branch was pushed. The import asks `gh` for
+the PR's `commits` and uses the newest `committedDate` as `last_pushed_at`. A rebase, an
+amend or a squash resets the committer date, so this follows force-pushes in practice. A
+push of commits that were made earlier shows the earlier time.
+
 ### Single flight and the worker
 
 `POST /api/crons/run` does not do the work. It records the run and starts a detached
@@ -179,11 +224,15 @@ Claude Code and takes minutes, which is far longer than a request should be held
 the dev server autoreloads, so a run inside it would be killed half-finished the next time
 you save a file. Detaching the worker is what lets it survive that reload.
 
-Only one pass runs at a time. A caller that arrives while one is in flight joins it: `200`
-with the run already running, and no second worker. The check in the view is not what makes
-this safe — the `one_running_cron_run` partial unique constraint is, so two callers racing
-never both start a pass; the one the database refuses joins the other, or starts its own if
-that one has already finished. Before that check, any run whose worker pid is no longer a live
+Only one run of each kind runs at a time. A pass and an explain-diffs run can be in flight
+together, because they are different jobs on different clocks. A caller that arrives while
+a run of its kind is in flight joins it: `200` with the run already running, and no second
+worker. The check in the view is not what makes this safe — the
+`one_running_cron_run_per_kind` partial unique constraint is, so two callers racing never
+both start a run of one kind; the one the database refuses joins the other, or starts its
+own if that one has already finished. `POST /api/crons/explain-diffs/run` uses the same
+code as `POST /api/crons/run`, and the worker is the same `run_cron <id>`: the row says
+which kind it is. Before that check, any run whose worker pid is no longer a live
 process is reaped: marked `failed` with a `cron_error` alert saying the worker is gone, so
 a machine that rebooted mid-run does not block the cron for ever.
 
@@ -198,17 +247,19 @@ Everything the cron starts is read-only outside this app's own database.
 - Spawned sessions run with `--permission-prompts none` plus explicit allow and deny lists.
   Both deny lists block `Bash(gh pr comment:*)`, `Bash(gh pr review:*)`, `Bash(gh api -X:*)`,
   `Bash(git commit:*)`, `Bash(git push:*)`, `Bash(git checkout:*)`, and the Linear
-  `create_*`/`update_*`/`delete_*`/`save_*` tools. Triage also denies `Edit`, `MultiEdit`,
-  `gh pr merge`/`close`, `gh api --method`/`-f`/`-F`/`--input`/`graphql`, and
-  `git switch`/`stash`/`rebase`/`reset`, because it reads a checkout it must not disturb.
+  `create_*`/`update_*`/`delete_*`/`save_*` tools. Triage and diff explanation also deny
+  `Edit`, `MultiEdit`, `gh pr merge`/`close`, `gh api --method`/`-f`/`-F`/`--input`/`graphql`,
+  and `git switch`/`stash`/`rebase`/`reset`, because they read a checkout they must not
+  disturb. A diff explanation is not allowed `gh api` at all.
 - The same rule is repeated in `--append-system-prompt`, in words the model reads:
   read-only on Linear, GitHub and Slack. A brief session may write only under `BRIEFS_DIR`
   and never inside the repository; a triage session writes only its analysis JSON under
-  `<CRON_WORK_DIR>/triage/`.
+  `<CRON_WORK_DIR>/triage/`; a diff explanation session writes only its one HTML file under
+  `<CRON_WORK_DIR>/explanations/`.
 - Drafted replies are never posted. They land in a task that is blocked by the human review
   gate, so a person reads them before anyone answers a reviewer.
 - A run may start at most `CRON_MAX_SESSIONS_PER_RUN` sessions, briefs and triage sharing
-  the one allowance, and every session runs under `--max-budget-usd` and a timeout. Work
+  the one allowance (an explain-diffs run has its own), and every session runs under `--max-budget-usd` and a timeout. Work
   that does not fit is picked up by the next pass; it is deferred, never dropped.
 - A triage that fails leaves its comments untriaged, writes no tasks, and does not block
   the ticket. The next pass retries it.
@@ -222,17 +273,26 @@ whichever asked for it. From the system crontab, every fifteen minutes:
 */15 * * * * curl -s -X POST http://127.0.0.1:8000/api/crons/run
 ```
 
+The explain-diffs run goes on its own line, every minute. It does nothing, and records
+nothing, in a minute when no marked PR is due:
+
+```
+* * * * * curl -s -X POST http://127.0.0.1:8000/api/crons/explain-diffs/run
+```
+
 Or in the foreground, without the web server:
 
 ```bash
 cd backend && uv run python manage.py run_cron
 ```
 
-With no argument the command records a new run (`trigger: command`; `--trigger api` says
-otherwise) and does the work in the foreground. `run_cron <id>` executes a run that is
-already recorded, which is what the detached worker is given. The command does not join a
-run in flight the way the endpoint does: while one is running, the `one_running_cron_run`
-constraint refuses the insert and the command fails.
+With no argument the command records a new pass (`trigger: command`; `--trigger api` says
+otherwise) and does the work in the foreground. `run_cron --kind explain_diffs` records an
+explain-diffs run instead; unlike the endpoint, it records one even when no PR is due.
+`run_cron <id>` executes a run that is already recorded, which is what the detached worker
+is given; `--kind` is ignored then, because the row already has one. The command does not
+join a run in flight the way the endpoint does: while a run of the same kind is running,
+the `one_running_cron_run_per_kind` constraint refuses the insert and the command fails.
 
 ### Configuration
 
@@ -247,13 +307,13 @@ on.
 | `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person and in Todo are the ones the cron imports. | Ticket import is skipped. |
 | `GITHUB_USER` | GitHub login whose open PRs are imported. Comments by this login count as answers, so they never become pending. | PR import and comment triage are skipped. |
 | `GITHUB_REPOS` | Repos to import from, comma separated `owner/repo`. | PR import is skipped. |
-| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage session runs in the one for its PR's repo. | Briefs and triage are skipped. A path that is not a directory skips both too, with one alert naming `REPO_DIRS` and the path. |
+| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps of that run's kind. |
 | `BRIEFS_DIR` | Where `/ticket-brief` writes briefs, and the only directory a brief session may write to. | Briefs are skipped. |
-| `CLAUDE_BIN` | The Claude Code executable. Defaults to `claude`. | Briefs and triage are skipped. |
+| `CLAUDE_BIN` | The Claude Code executable. Defaults to `claude`. | Briefs, triage and diff explanations are skipped. |
 | `CLAUDE_SESSION_TIMEOUT_SECONDS` | Wall-clock limit per spawned session. Defaults to `1800`. | Never blank; a timed-out session is recorded `failed` with a `cron_error` alert. |
 | `CLAUDE_MAX_BUDGET_USD` | `--max-budget-usd` per spawned session. Defaults to `5`. | Never blank. |
-| `CRON_MAX_SESSIONS_PER_RUN` | How many sessions one run may start, briefs and triage together. Defaults to `3`. | Never blank. |
-| `CRON_WORK_DIR` | Scratch space the cron owns: worker logs under `crons/`, triage analyses under `triage/`. Defaults to `backend/var`. | Triage is skipped. |
+| `CRON_MAX_SESSIONS_PER_RUN` | How many sessions one run may start, briefs and triage together; an explain-diffs run has the same allowance of its own. Defaults to `3`. | Never blank. |
+| `CRON_WORK_DIR` | Scratch space the cron owns: worker logs under `crons/`, triage analyses under `triage/`, diff explanations under `explanations/`. Defaults to `backend/var`. | Triage and diff explanations are skipped. |
 
 ## API reference
 
@@ -279,7 +339,7 @@ through this endpoint:
 
 | Field | Values | Notes |
 |---|---|---|
-| `purpose` | `manual`, `ticket_brief`, `pr_triage` | `manual` for every session registered through this endpoint. |
+| `purpose` | `manual`, `ticket_brief`, `pr_triage`, `diff_explanation` | `manual` for every session registered through this endpoint. |
 | `model` | e.g. `opus`, or `null` | The model the cron launched the session with. `null` on a manual session. |
 | `effort` | e.g. `high`, or `null` | The reasoning effort it was launched with. `null` on a manual session. |
 | `status` | `running`, `finished`, `failed`, or `null` | How the spawned process ended. `null` on a manual session: nothing here watches it. |
@@ -953,13 +1013,14 @@ a title and, once the ticket has tasks, a multi-select of dependencies.
 
 ### Crons
 
-One `CronRun` row is one pass (see "Crons"). The `CronRun` shape:
+One `CronRun` row is one run (see "Crons"). The `CronRun` shape:
 
 ```
-id, status, trigger, summary, error, pid, started_at, created_at, finished_at
+id, status, trigger, kind, summary, error, pid, started_at, created_at, finished_at
 ```
 
-`status` is `running`, `finished`, or `failed`. `trigger` is `api` or `command`. `summary`
+`status` is `running`, `finished`, or `failed`. `trigger` is `api` or `command`. `kind` is
+`pass` or `explain_diffs`; an explain-diffs run's `summary` reads like `1 explanation`. `summary`
 and `error` are `""` until there is something to say; `pid` is the detached worker's
 process id, `null` for a run started by the command in the foreground. `finished_at` is
 `null` while the run is in flight.
@@ -979,6 +1040,7 @@ curl -s -X POST http://localhost:8000/api/crons/run
   "id": 1,
   "status": "running",
   "trigger": "api",
+  "kind": "pass",
   "summary": "",
   "error": "",
   "pid": 48213,
@@ -1001,9 +1063,23 @@ is done the run reads:
 }
 ```
 
+#### `POST /api/crons/explain-diffs/run`
+
+Start an explain-diffs run (see "Explaining PR diffs"). No body. Returns `200` with the
+explain-diffs run already in flight when there is one; else `204` with no body, and no run
+recorded, when no marked PR is due; else `202` with a new `CronRun` (`kind:
+"explain_diffs"`) that is already `running` and whose worker has been started. A pass in
+flight does not stop it.
+
+```bash
+curl -s -X POST http://localhost:8000/api/crons/explain-diffs/run
+```
+
 #### `GET /api/crons/summary`
 
-Whether a pass is running, and the latest run whatever its state. The header reads this.
+Whether a pass is running, and the latest pass whatever its state. The header reads this.
+Explain-diffs runs are not counted here: they run every minute a PR is due, and would hide
+the pass.
 
 ```bash
 curl -s http://localhost:8000/api/crons/summary
@@ -1016,6 +1092,7 @@ curl -s http://localhost:8000/api/crons/summary
     "id": 1,
     "status": "finished",
     "trigger": "api",
+    "kind": "pass",
     "summary": "2 tickets, 1 brief, 3 pull requests, 1 triage",
     "error": "",
     "pid": 48213,
@@ -1026,11 +1103,11 @@ curl -s http://localhost:8000/api/crons/summary
 }
 ```
 
-`last_run` is `null` before the first run.
+`last_run` is `null` before the first pass.
 
 #### `GET /api/crons/runs`
 
-Every run as `CronRun[]`, newest first.
+Every run of both kinds as `CronRun[]`, newest first.
 
 #### `GET /api/crons/runs/{id}`
 
@@ -1132,14 +1209,21 @@ itself uses, `(repo, number)`. The `PullRequestItem` shape:
 
 ```
 id, repo, number, url, title, branch, head_sha, state, author, ticket_id, comment_count,
-last_triage_session
+last_triage_session, last_pushed_at, explain_diff_interval_minutes, explanation
 ```
 
 `state` is lower-cased on the way in (`open`, `merged`, `closed`), so it reads like every
 other state in this API. `ticket_id` is `null` until the cron or a human links the PR.
 `comment_count` is how much has been said across GitHub's three comment feeds.
 `last_triage_session` is the full `Actor` of the session that last triaged the comments, or
-`null`, so the row can name it and offer to resume it.
+`null`, so the row can name it and offer to resume it. `last_pushed_at` is the newest
+committer date on the branch, which stands in for the push time GitHub no longer reports
+(see "Explaining PR diffs"); `null` until an import read the commits.
+`explain_diff_interval_minutes` is how often the explain-diffs cron checks the PR; `null`
+means off. `explanation` is `{head_sha, updated_at, session}` for the latest explanation, or
+`null`: `head_sha` is the commit it explains, so an explanation whose `head_sha` is not the
+PR's own is out of date, and `session` is the full `Actor` that wrote it (`null` once that
+session row is gone).
 
 #### `GET /api/pull-requests`
 
@@ -1167,6 +1251,17 @@ curl -s http://localhost:8000/api/pull-requests
       "session_id": "3a7f1d02-9c44-4a11-b0e6-2d5c8f31aa90",
       "name": "neat-finch",
       "directory": "/home/me/code/avantos"
+    },
+    "last_pushed_at": "2026-09-17T08:52:10Z",
+    "explain_diff_interval_minutes": 15,
+    "explanation": {
+      "head_sha": "9f1c2ae6d3b74c0f8ab21d5e7c4a90b3d6e81f42",
+      "updated_at": "2026-09-17T09:04:31.220Z",
+      "session": {
+        "session_id": "b81e40c7-2f5a-4d9e-8c13-6a0f27d9e5b4",
+        "name": "quiet-heron",
+        "directory": "/home/me/code/avantos"
+      }
     }
   }
 ]
@@ -1194,17 +1289,46 @@ curl -s -X PATCH http://localhost:8000/api/pull-requests/2 -H 'Content-Type: app
   -d '{"ticket_id":1,"actor_session_id":"human"}'
 ```
 
+#### `PUT /api/pull-requests/{id}/explain-diff`
+
+Set how often the explain-diffs cron checks this PR. Body: `interval_minutes` (required), a
+whole number `>= 1`, or `null` to turn it off. Returns `200` with the `PullRequestItem`.
+No actor is asked for and no timeline entry is written: this is a setting on how the
+tracker watches the PR, not a change to the ticket's work. Setting it also clears the last
+check, so the PR is due on the next tick.
+
+`404` when the PR does not exist; `422` when `interval_minutes` is missing, `0`, negative,
+or not a whole number.
+
+```bash
+curl -s -X PUT http://localhost:8000/api/pull-requests/2/explain-diff \
+  -H 'Content-Type: application/json' -d '{"interval_minutes":15}'
+```
+
+#### `GET /api/pull-requests/{id}/explanation`
+
+The HTML explanation a `diff_explanation` session wrote for this PR, served as
+`text/html; charset=utf-8`. Like `GET /api/tickets/{id}/brief`, it is left out of the
+OpenAPI document and the generated client. `404` when the PR has no explanation, and also
+when the row points at a file that is no longer there.
+
+```bash
+curl -s http://localhost:8000/api/pull-requests/2/explanation -o explanation.html
+```
+
 ### Errors
 
 | Code | When | Body |
 |---|---|---|
-| `422` | Body fails validation (missing field; empty or whitespace-only `title`/`reason`/`body`/`status`; `status` over 100 chars; `null` on a non-nullable PATCH field; bad `priority`, `state`, `sort`, or `order`). | `{"detail": [ ...pydantic errors... ]}` (a list) |
+| `422` | Body fails validation (missing field; empty or whitespace-only `title`/`reason`/`body`/`status`; `status` over 100 chars; `null` on a non-nullable PATCH field; bad `priority`, `state`, `sort`, or `order`; `interval_minutes` below 1 or not a whole number). | `{"detail": [ ...pydantic errors... ]}` (a list) |
 | `422` | `PUT /api/sessions/{id}` with a reserved id: `human` or `cron`. No session may claim either name. | `{"detail": "session_id 'cron' is reserved"}` (a string) |
 | `404` | Ticket id does not exist. | `{"detail": "Not Found: No Ticket matches the given query."}` (`DEBUG=True` form) |
 | `404` | Task id does not exist. | `{"detail": "Not Found: No Task matches the given query."}` (`DEBUG=True` form) |
 | `404` | Cron run, alert, or pull request id does not exist. | `{"detail": "Not Found: No CronRun matches the given query."}` (`DEBUG=True` form) |
 | `404` | The ticket has no brief. | `{"detail": "Not Found: No TicketBrief matches the given query."}` (`DEBUG=True` form) |
 | `404` | The ticket has a brief but the file it points at cannot be read. | `{"detail": "no brief for this ticket"}` |
+| `404` | The PR has no explanation. | `{"detail": "Not Found: No DiffExplanation matches the given query."}` (`DEBUG=True` form) |
+| `404` | The PR has an explanation but the file it points at cannot be read. | `{"detail": "no explanation for this pull request"}` |
 | `400` | `actor_session_id` is not a registered session and not `human` or `cron`. | `{"detail": "unknown actor"}` |
 | `400` | `ticket_id` on `PATCH /api/pull-requests/{id}` names no ticket. | `{"detail": "unknown ticket"}` |
 | `400` | `parent_id` names no ticket, or breaks the one-level rule (see "Sub-tickets"). | `{"detail": "unknown parent"}` and three others |
@@ -1224,18 +1348,21 @@ task-tracking/
   backend/                      # Django 6 + django-ninja + SQLite, managed by uv
     manage.py
     .env.example                # copy to .env; every cron setting lives here
-    var/                        # gitignored: worker logs, triage analyses (CRON_WORK_DIR)
+    var/                        # gitignored: worker logs, triage analyses, diff explanations (CRON_WORK_DIR)
     config/settings.py, urls.py # api mounted at /api
     tracker/
       models.py                 # Ticket, Tag, Status, Session, TimelineEntry, Task, TaskDependency,
-                                # TaskHistoryEntry, CronRun, Alert, TicketBrief, PullRequest, PRComment
+                                # TaskHistoryEntry, CronRun, Alert, TicketBrief, PullRequest,
+                                # DiffExplanation, PRComment
       schemas.py                # request/response schemas (the OpenAPI source of truth)
       api/tickets.py, sessions.py, statuses.py, tasks.py, crons.py, alerts.py, pull_requests.py
       services/actors.py, tags.py, names.py, tasks.py (DAG checks), changes.py,
-        tickets.py, sessions.py, crons.py, briefs.py, pull_requests.py, triage.py
+        tickets.py, sessions.py, crons.py, briefs.py, pull_requests.py, triage.py,
+        diff_explanations.py
       integrations/             # the wire: linear.py, github.py, claude_runner.py, processes.py
       management/commands/run_cron.py
-      migrations/               # 0007 seeds the ten built-in statuses; 0016 adds the cron models
+      migrations/               # 0007 seeds the ten built-in statuses; 0016 adds the cron models;
+                                # 0017 adds run kinds, PR last push and diff explanations
       tests/                    # pytest, HTTP through ninja's TestClient
   frontend/                     # Vite + React 19 + TypeScript + Tailwind + shadcn, managed by pnpm
     openapi.json                # exported from the backend by make gen-api (gitignored)

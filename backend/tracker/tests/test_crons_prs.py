@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from django.utils.dateparse import parse_datetime
 
 from tracker.tests import fakes
 from tracker.tests.conftest import run_cron
@@ -55,6 +56,7 @@ def test_open_prs_by_the_github_user_are_imported_and_listed(
         "headRefOid",
         "state",
         "author",
+        "commits",
     } <= asked_for, call.argv
 
     prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
@@ -71,6 +73,39 @@ def test_open_prs_by_the_github_user_are_imported_and_listed(
         assert row["author"] == pull_request["author"]["login"]
         assert row["state"] == "open"
         assert pull_request["state"] == "OPEN", "the fixture no longer shouts its state"
+
+
+def test_last_push_is_the_newest_committer_date_on_the_branch(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """GitHub no longer reports a push time, so the import reads the commits instead.
+
+    The committer date is reset whenever a commit is rewritten — rebase, amend,
+    squash — which is what a force-push publishes, so the newest committer date across
+    the PR's commits stands in for the last push. It is the committer date and not the
+    author date: PR 9234's last commit was authored on the 11th of August and rebased
+    on the 27th, and the 27th is when it reached GitHub. The expected value is read back
+    out of the capture, and compared as a moment rather than as a string, because the
+    API writes its own ISO spelling.
+    """
+    linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
+    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+
+    run_cron(client)
+
+    prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
+    for pull_request in fixture_json("gh/pr_list.json"):
+        commits = pull_request["commits"]
+        assert commits, pull_request["number"]
+        newest = max(parse_datetime(commit["committedDate"]) for commit in commits)
+        row = prs[pull_request["number"]]
+        assert row["last_pushed_at"] is not None, row
+        assert parse_datetime(row["last_pushed_at"]) == newest, row
+
+    rebased = next(pr for pr in fixture_json("gh/pr_list.json") if pr["number"] == 9234)
+    last = rebased["commits"][-1]
+    assert last["authoredDate"] < last["committedDate"], "the capture is no longer rebased"
 
 
 def test_pr_is_linked_to_the_ticket_whose_identifier_appears_in_branch_title_or_body_case_insensitively(  # noqa: E501

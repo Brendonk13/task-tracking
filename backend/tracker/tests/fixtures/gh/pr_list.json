@@ -14,7 +14,39 @@
     "state": "OPEN",
     "title": "Brendonkeirle/con 2513 add sei public key for encrypting saml",
     "updatedAt": "2026-09-18T13:24:28Z",
-    "url": "https://github.com/mosaic-avantos/avantos/pull/10264"
+    "url": "https://github.com/mosaic-avantos/avantos/pull/10264",
+    "commits": [
+      {
+        "authoredDate": "2026-09-17T18:55:10Z",
+        "authors": [
+          {
+            "email": "brendon.keirle@avantos.ai",
+            "id": "MDQ6VXNlcjM2MjAzOTQw",
+            "login": "Brendonk13",
+            "name": "Brendon Keirle"
+          }
+        ],
+        "committedDate": "2026-09-17T19:20:41Z",
+        "messageBody": "",
+        "messageHeadline": "add sei public key secret",
+        "oid": "0b6e1f4d9a2c47e8b3f5a1d6c9e2b7f40a8d3c51"
+      },
+      {
+        "authoredDate": "2026-09-18T12:02:37Z",
+        "authors": [
+          {
+            "email": "brendon.keirle@avantos.ai",
+            "id": "MDQ6VXNlcjM2MjAzOTQw",
+            "login": "Brendonk13",
+            "name": "Brendon Keirle"
+          }
+        ],
+        "committedDate": "2026-09-18T13:21:09Z",
+        "messageBody": "",
+        "messageHeadline": "wire the key into stratos workloads",
+        "oid": "5ccc11caacdbf528b01df78b399341fcc9c6bccb"
+      }
+    ]
   },
   {
     "author": {
@@ -31,7 +63,24 @@
     "state": "OPEN",
     "title": "[CON-2386] Unskip Forms auto-save validation test",
     "updatedAt": "2026-09-15T18:47:46Z",
-    "url": "https://github.com/mosaic-avantos/avantos/pull/10172"
+    "url": "https://github.com/mosaic-avantos/avantos/pull/10172",
+    "commits": [
+      {
+        "authoredDate": "2026-09-15T15:31:02Z",
+        "authors": [
+          {
+            "email": "brendon.keirle@avantos.ai",
+            "id": "MDQ6VXNlcjM2MjAzOTQw",
+            "login": "Brendonk13",
+            "name": "Brendon Keirle"
+          }
+        ],
+        "committedDate": "2026-09-15T15:38:44Z",
+        "messageBody": "",
+        "messageHeadline": "Unskip Forms auto-save validation test",
+        "oid": "557ad7f8f9abeaf72b6d62d085ef0bf9f641916f"
+      }
+    ]
   },
   {
     "author": {
@@ -48,6 +97,38 @@
     "state": "OPEN",
     "title": "update agents.md with product and deployment context section",
     "updatedAt": "2026-08-27T22:18:15Z",
-    "url": "https://github.com/mosaic-avantos/avantos/pull/9234"
+    "url": "https://github.com/mosaic-avantos/avantos/pull/9234",
+    "commits": [
+      {
+        "authoredDate": "2026-08-11T02:20:13Z",
+        "authors": [
+          {
+            "email": "brendon.keirle@avantos.ai",
+            "id": "MDQ6VXNlcjM2MjAzOTQw",
+            "login": "Brendonk13",
+            "name": "Brendon Keirle"
+          }
+        ],
+        "committedDate": "2026-08-11T02:30:05Z",
+        "messageBody": "",
+        "messageHeadline": "add product and deployment context to AGENTS.md",
+        "oid": "3e9d0c7a1b5f48e2a6c4d8b0f2e7a9c1d3b5f760"
+      },
+      {
+        "authoredDate": "2026-08-11T02:29:50Z",
+        "authors": [
+          {
+            "email": "brendon.keirle@avantos.ai",
+            "id": "MDQ6VXNlcjM2MjAzOTQw",
+            "login": "Brendonk13",
+            "name": "Brendon Keirle"
+          }
+        ],
+        "committedDate": "2026-08-27T22:15:31Z",
+        "messageBody": "",
+        "messageHeadline": "reference terminology/README.md",
+        "oid": "925212ec512b4c261628d23948b422a1faf94cc3"
+      }
+    ]
   }
 ]

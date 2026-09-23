@@ -11,9 +11,11 @@ import {
   makeTask,
   makeTaskHistoryEntry,
   makeTicket,
+  makePullRequest,
   makeTicketDetail,
   makeTimelineEntry,
   recordRequests,
+  statefulPullRequests,
   statefulTicketDetail,
   statusesHandler,
   ticketDetailHandler,
@@ -574,6 +576,157 @@ describe("TicketDetailPage", () => {
     expect(await screen.findByText("No pull requests.")).toBeInTheDocument()
     expect(screen.queryByRole("list", { name: /^pull requests$/i })).toBeNull()
   })
+
+  // Explain-diff convention: each PR row also shows "pushed <relative time>" from the listing's
+  // `last_pushed_at` inside a <time> whose title is the absolute moment (hidden when null); an
+  // "Explanation" link to /api/pull-requests/{id}/explanation (new tab) when the listing has an
+  // `explanation`, with an "outdated" badge when that explanation's head_sha is not the PR's
+  // own; and a number field labelled "Explain-diff interval (minutes)" (placeholder "off").
+  // Blank is off (null), a positive whole number is minutes; the field saves on blur and on
+  // Enter, only when the value changed, via PUT /api/pull-requests/{id}/explain-diff, and an
+  // invalid value shows an inline alert and sends nothing.
+  function ticketWithPullRequests(...ids: [id: number, number: number][]) {
+    return ticketDetailHandler(
+      makeTicketDetail({
+        id: 7,
+        title: "Fix login",
+        pull_requests: ids.map(([id, number]) => ({
+          id,
+          number,
+          url: `https://github.com/mosaic-avantos/avantos/pull/${number}`,
+          state: "open",
+        })),
+      }),
+    )
+  }
+
+  async function pullRequestRows() {
+    renderDetail(7)
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    const list = await screen.findByRole("list", { name: /^pull requests$/i })
+    return within(list).getAllByRole("listitem")
+  }
+
+  it("shows when each PR was last pushed, with the exact moment on hover", async () => {
+    const pushedAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+    const prs = statefulPullRequests([
+      makePullRequest({ id: 101, number: 42, last_pushed_at: pushedAt }),
+      makePullRequest({ id: 102, number: 43, last_pushed_at: null }),
+    ])
+    server.use(ticketWithPullRequests([101, 42], [102, 43]), ...prs.handlers)
+
+    const rows = await pullRequestRows()
+
+    expect(rows[0]).toHaveTextContent("pushed 2 hours ago")
+    const time = within(rows[0]!).getByText("2 hours ago")
+    expect(time.tagName).toBe("TIME")
+    expect(time).toHaveAttribute("dateTime", pushedAt)
+    expect(time).toHaveAttribute("title", new Date(pushedAt).toLocaleString())
+    expect(rows[1]).not.toHaveTextContent(/pushed/i)
+  })
+
+  it("links each explanation and marks it outdated once the branch has moved on", async () => {
+    const explanation = (head_sha: string) => ({
+      head_sha,
+      updated_at: "2026-09-21T12:00:00Z",
+      session: { session_id: "sess-3", name: "neat-finch", directory: "/home/dev/app" },
+    })
+    const prs = statefulPullRequests([
+      makePullRequest({ id: 101, number: 42, head_sha: "aaa111", explanation: explanation("aaa111") }),
+      makePullRequest({ id: 102, number: 43, head_sha: "bbb222", explanation: explanation("aaa111") }),
+      makePullRequest({ id: 103, number: 44 }),
+    ])
+    server.use(ticketWithPullRequests([101, 42], [102, 43], [103, 44]), ...prs.handlers)
+
+    const rows = await pullRequestRows()
+
+    const current = within(rows[0]!).getByRole("link", { name: /^explanation$/i })
+    expect(current).toHaveAttribute("href", "/api/pull-requests/101/explanation")
+    expect(current).toHaveAttribute("target", "_blank")
+    expect(current.getAttribute("rel")).toMatch(/\bnoopener\b/)
+    expect(within(rows[0]!).queryByText("outdated")).toBeNull()
+
+    expect(within(rows[1]!).getByRole("link", { name: /^explanation$/i })).toHaveAttribute(
+      "href",
+      "/api/pull-requests/102/explanation",
+    )
+    expect(within(rows[1]!).getByText("outdated")).toBeVisible()
+
+    expect(within(rows[2]!).queryByRole("link", { name: /^explanation$/i })).toBeNull()
+  })
+
+  it("saves a typed explain-diff interval on blur, once, and Enter saves too", async () => {
+    const user = userEvent.setup()
+    const prs = statefulPullRequests([
+      makePullRequest({ id: 101, number: 42 }),
+      makePullRequest({ id: 102, number: 43 }),
+    ])
+    server.use(ticketWithPullRequests([101, 42], [102, 43]), ...prs.handlers)
+
+    const rows = await pullRequestRows()
+    const field = within(rows[0]!).getByLabelText("Explain-diff interval (minutes)")
+    expect(field).toHaveAttribute("placeholder", "off")
+    expect(field).toHaveValue(null)
+
+    await user.click(field)
+    await user.tab()
+    expect(prs.intervalRequests).toEqual([]) // nothing changed, nothing sent
+
+    await user.type(field, "15")
+    await user.tab()
+    await waitFor(() =>
+      expect(prs.intervalRequests).toEqual([{ pullRequestId: 101, body: { interval_minutes: 15 } }]),
+    )
+
+    await user.click(field)
+    await user.tab()
+    expect(prs.intervalRequests).toHaveLength(1)
+
+    const other = within(rows[1]!).getByLabelText("Explain-diff interval (minutes)")
+    await user.type(other, "30{Enter}")
+    await waitFor(() => expect(prs.intervalRequests).toHaveLength(2))
+    expect(prs.intervalRequests[1]).toEqual({ pullRequestId: 102, body: { interval_minutes: 30 } })
+    await user.tab()
+    expect(prs.intervalRequests).toHaveLength(2) // Enter already sent it
+  })
+
+  it("clearing the explain-diff interval turns it off with null", async () => {
+    const user = userEvent.setup()
+    const prs = statefulPullRequests([
+      makePullRequest({ id: 101, number: 42, explain_diff_interval_minutes: 10 }),
+    ])
+    server.use(ticketWithPullRequests([101, 42]), ...prs.handlers)
+
+    const [row] = await pullRequestRows()
+    const field = within(row!).getByLabelText("Explain-diff interval (minutes)")
+    expect(field).toHaveValue(10)
+
+    await user.clear(field)
+    await user.tab()
+
+    await waitFor(() =>
+      expect(prs.intervalRequests).toEqual([{ pullRequestId: 101, body: { interval_minutes: null } }]),
+    )
+  })
+
+  it.each(["0", "-3", "1.5"])(
+    "an explain-diff interval of %s is refused inline and never sent",
+    async (typed) => {
+      const user = userEvent.setup()
+      const prs = statefulPullRequests([makePullRequest({ id: 101, number: 42 })])
+      server.use(ticketWithPullRequests([101, 42]), ...prs.handlers)
+
+      const [row] = await pullRequestRows()
+      const field = within(row!).getByLabelText("Explain-diff interval (minutes)")
+
+      await user.type(field, `${typed}{Enter}`)
+      await user.tab()
+
+      expect(within(row!).getByRole("alert")).toHaveTextContent(/whole number of minutes/i)
+      expect(field).toHaveAttribute("aria-invalid", "true")
+      expect(prs.intervalRequests).toEqual([])
+    },
+  )
 
   // ---- Reviewer pins (end of F3/F4) ----
 

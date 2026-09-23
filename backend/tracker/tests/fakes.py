@@ -7,7 +7,10 @@ Fixture provenance (``tracker/tests/fixtures``):
 
 * ``gh/*.json`` — real, captured from ``mosaic-avantos/avantos`` with read-only ``gh``
   calls (``pr list`` on the open PRs, ``pr view`` on merged PR 10128, and the three
-  comment endpoints of PR 9964), trimmed to a few items.
+  comment endpoints of PR 9964), trimmed to a few items. The ``commits`` arrays on
+  ``pr_list.json`` and ``pr_view_merged.json`` were added by hand afterwards, in the
+  shape ``gh pr view --json commits`` prints, when the import started asking for them;
+  each PR's last commit is its ``headRefOid``.
 * ``claude/structured_output_probe.json`` and ``claude/triage_real_capture.json`` — real
   ``claude -p --output-format json --json-schema`` stdout. The probe fixes the key the
   structured object lands in (``structured_output``); the capture is one real
@@ -97,6 +100,9 @@ class Reply:
     returncode: int = 0
     timeout: bool = False
     side_effect: Callable[[Call], None] | None = None
+    # Build stdout from the call itself, for a reply that has to echo something only
+    # the argv knows — a path the prompt named, say. Wins over ``stdout`` when set.
+    stdout_for: Callable[[Call], str] | None = None
 
 
 @dataclass
@@ -161,7 +167,8 @@ class FakeProcesses:
             reply.side_effect(call)
         if reply.timeout:
             raise subprocess.TimeoutExpired(argv, timeout or 0)
-        return subprocess.CompletedProcess(argv, reply.returncode, reply.stdout, reply.stderr)
+        stdout = reply.stdout_for(call) if reply.stdout_for is not None else reply.stdout
+        return subprocess.CompletedProcess(argv, reply.returncode, stdout, reply.stderr)
 
     def popen(self, argv, **kwargs):
         argv = [str(a) for a in argv]

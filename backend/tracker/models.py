@@ -5,6 +5,7 @@ class SessionPurpose(models.TextChoices):
     MANUAL = "manual"
     TICKET_BRIEF = "ticket_brief"
     PR_TRIAGE = "pr_triage"
+    DIFF_EXPLANATION = "diff_explanation"
 
 
 class SessionStatus(models.TextChoices):
@@ -219,6 +220,20 @@ class CronRunTrigger(models.TextChoices):
     COMMAND = "command"
 
 
+class CronRunKind(models.TextChoices):
+    """Which of the cron's jobs a run is.
+
+    ``pass`` is the fifteen-minute pass over Linear and GitHub. ``explain_diffs`` is the
+    minute-by-minute check of the pull requests someone asked to have explained. They
+    are separate kinds rather than one pass because they run on different clocks: a
+    minute cron that had to wait out a pass would miss its minute, and a pass that had
+    to wait for an explanation would skip a quarter hour.
+    """
+
+    PASS = "pass"
+    EXPLAIN_DIFFS = "explain_diffs"
+
+
 class CronRun(models.Model):
     """One pass of the cron over its configured work.
 
@@ -232,6 +247,9 @@ class CronRun(models.Model):
         max_length=20, choices=CronRunStatus.choices, default=CronRunStatus.RUNNING
     )
     trigger = models.CharField(max_length=20, choices=CronRunTrigger.choices)
+    kind = models.CharField(
+        max_length=20, choices=CronRunKind.choices, default=CronRunKind.PASS
+    )
     summary = models.TextField(default="", blank=True)
     error = models.TextField(default="", blank=True)
     pid = models.IntegerField(null=True, blank=True)
@@ -243,16 +261,18 @@ class CronRun(models.Model):
         # Newest first: the API and the UI both want the latest run at the top.
         ordering = ["-started_at", "-id"]
         constraints = [
-            # One pass at a time. Two triggers can fire at once — a system cron line
-            # and the frontend button — and a second pass would import the same
-            # tickets and spawn the same sessions twice. A check in the view cannot
+            # One run of each kind at a time. Two triggers can fire at once — a system
+            # cron line and the frontend button — and a second pass would import the
+            # same tickets and spawn the same sessions twice. A check in the view cannot
             # promise that under a race, so the database refuses the second row: the
             # partial index only covers rows that are still running, which leaves any
-            # number of finished and failed runs in the history.
+            # number of finished and failed runs in the history. It is keyed on the kind
+            # because the kinds are different jobs on different clocks: a pass in
+            # flight is no reason for the minute's explain-diffs check not to run.
             models.UniqueConstraint(
-                fields=["status"],
+                fields=["kind"],
                 condition=models.Q(status=CronRunStatus.RUNNING),
-                name="one_running_cron_run",
+                name="one_running_cron_run_per_kind",
             )
         ]
 
@@ -366,6 +386,15 @@ class PullRequest(models.Model):
         on_delete=models.SET_NULL,
         related_name="triaged_pull_requests",
     )
+    # When the branch was last pushed, as near as GitHub will say: the committer date
+    # of the newest commit on it. Null until an import has read the commits.
+    last_pushed_at = models.DateTimeField(null=True, blank=True)
+    # The second hand-set column: how often, in minutes, a person wants this PR's diff
+    # explained again. Null means nobody asked, so the explain-diffs cron leaves it be.
+    explain_diff_interval_minutes = models.PositiveIntegerField(null=True, blank=True)
+    # When the explain-diffs cron last asked GitHub about this PR; null until it has,
+    # which is also what makes a PR that was just switched on due at once.
+    explain_diff_checked_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -375,6 +404,34 @@ class PullRequest(models.Model):
         ]
         # Newest PR first within a repo: that is the order a person scans them in.
         ordering = ["repo", "-number"]
+
+
+class DiffExplanation(models.Model):
+    """Where the explanation of a PR's diff landed on disk, and which commit it explains.
+
+    Like a ticket brief, the explanation is a file a Claude Code session wrote, so the
+    row is only the pointer a human opens it by. One per pull request, because a later
+    run explains the same PR again and replaces what it said. ``head_sha`` is the commit
+    the run was pointed at — read before it started, not after — which is what lets the
+    cron tell an up-to-date explanation from one a later push has made stale.
+    """
+
+    pull_request = models.OneToOneField(
+        PullRequest, on_delete=models.CASCADE, related_name="explanation"
+    )
+    html_path = models.TextField()
+    head_sha = models.CharField(max_length=64)
+    # The run that produced it, kept so a reader can resume the transcript behind it;
+    # null once that session row is gone.
+    session = models.ForeignKey(
+        Session,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="diff_explanations",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
 
 class PRCommentKind(models.TextChoices):

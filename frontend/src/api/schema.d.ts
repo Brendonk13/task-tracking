@@ -257,7 +257,7 @@ export interface paths {
         put?: never;
         /**
          * Start Run
-         * @description Record the run here, then let a detached worker do it (§4 C5.1, C5.2).
+         * @description Record the pass here, then let a detached worker do it (§4 C5.1, C5.2).
          *
          *     A cron pass talks to Linear, GitHub and Claude Code and takes minutes, which is far
          *     longer than a request should hold and longer than the autoreloading web process can
@@ -267,13 +267,40 @@ export interface paths {
          *
          *     Only one pass runs at a time. A caller that arrives while one is in flight is not
          *     doing anything wrong, so it joins that run with 200 and no second worker is started;
-         *     202 is kept for "I started one". Two callers racing both pass the check above, so
-         *     the last word is the ``one_running_cron_run`` constraint: the loser's INSERT fails
-         *     and it joins the winner's run like any other late caller — or, if the winner has
-         *     already finished by then, starts the pass itself, since either way the caller is
-         *     answered with a run that exists.
+         *     202 is kept for "I started one". ``start_or_join`` is where that lives, because the
+         *     explain-diffs trigger keeps the same promise.
          */
         post: operations["tracker_api_crons_start_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/crons/explain-diffs/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Explain Diffs Run
+         * @description Check the PRs someone asked to have explained, when any of them is due.
+         *
+         *     This is meant to be hit every minute by a system cron line, so it answers the way a
+         *     pass trigger does — 202 with a run it started, 200 with the one already in flight —
+         *     with one addition: when no marked PR's interval has run out there is nothing for a
+         *     run to do, and it answers 204 without recording one. A row per minute that says
+         *     "nothing was due" would bury the runs that did something, and the history is where
+         *     a person goes to find those.
+         *
+         *     A run already in flight is joined before anything is counted, so a long explanation
+         *     is followed rather than doubled, whether or not more PRs have fallen due behind it.
+         */
+        post: operations["tracker_api_crons_start_explain_diffs_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -287,7 +314,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Crons Summary */
+        /**
+         * Crons Summary
+         * @description What the header shows: whether a pass is in flight, and what the last one did.
+         *
+         *     Only passes count. The explain-diffs run fires every minute a marked PR is due, and
+         *     a header that reported it would read "running" for most of the day and hide the
+         *     pass a person pressed the button to start.
+         */
         get: operations["tracker_api_crons_crons_summary"];
         put?: never;
         post?: never;
@@ -441,6 +475,35 @@ export interface paths {
          *     way.
          */
         patch: operations["tracker_api_pull_requests_patch_pull_request"];
+        trace?: never;
+    };
+    "/api/pull-requests/{pull_request_id}/explain-diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Explain Diff Interval
+         * @description Say how often this PR's diff should be explained, or stop it with ``null``.
+         *
+         *     This is a setting on how the tracker watches a PR, not a fact about the work, so no
+         *     actor is asked for and no timeline entry is written: the ticket's history is about
+         *     the ticket, and "explain this every ten minutes" changes nothing a reader of that
+         *     history needs to know.
+         *
+         *     The last check is forgotten along with the old interval, so a PR that was just
+         *     switched on — or whose interval was shortened — is looked at on the next tick of
+         *     the explain-diffs cron rather than whenever the old interval would have run out.
+         */
+        put: operations["tracker_api_pull_requests_set_explain_diff_interval"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
 }
@@ -839,7 +902,7 @@ export interface components {
          * SessionPurpose
          * @enum {string}
          */
-        SessionPurpose: "manual" | "ticket_brief" | "pr_triage";
+        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation";
         /**
          * SessionStatus
          * @enum {string}
@@ -892,6 +955,7 @@ export interface components {
             id: number;
             status: components["schemas"]["CronRunStatus"];
             trigger: components["schemas"]["CronRunTrigger"];
+            kind: components["schemas"]["CronRunKind"];
             /** Summary */
             summary: string;
             /** Error */
@@ -911,6 +975,18 @@ export interface components {
             /** Finished At */
             finished_at: string | null;
         };
+        /**
+         * CronRunKind
+         * @description Which of the cron's jobs a run is.
+         *
+         *     ``pass`` is the fifteen-minute pass over Linear and GitHub. ``explain_diffs`` is the
+         *     minute-by-minute check of the pull requests someone asked to have explained. They
+         *     are separate kinds rather than one pass because they run on different clocks: a
+         *     minute cron that had to wait out a pass would miss its minute, and a pass that had
+         *     to wait for an explanation would skip a quarter hour.
+         * @enum {string}
+         */
+        CronRunKind: "pass" | "explain_diffs";
         /**
          * CronRunStatus
          * @enum {string}
@@ -974,6 +1050,24 @@ export interface components {
             undismissed_count: number;
         };
         /**
+         * DiffExplanationRef
+         * @description Enough of a PR's explanation to link to it and to tell whether it is stale.
+         *
+         *     The HTML itself comes from the explanation endpoint. ``head_sha`` is the commit the
+         *     explanation describes, so a reader comparing it with the PR's own ``head_sha`` can
+         *     see that a push has landed since it was written.
+         */
+        DiffExplanationRef: {
+            /** Head Sha */
+            head_sha: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            session: components["schemas"]["Actor"] | null;
+        };
+        /**
          * PullRequestItem
          * @description A pull request as this app last saw it on GitHub.
          *
@@ -1007,6 +1101,11 @@ export interface components {
              */
             comment_count?: number;
             last_triage_session?: components["schemas"]["Actor"] | null;
+            /** Last Pushed At */
+            last_pushed_at?: string | null;
+            /** Explain Diff Interval Minutes */
+            explain_diff_interval_minutes?: number | null;
+            explanation?: components["schemas"]["DiffExplanationRef"] | null;
         };
         /**
          * PullRequestPatch
@@ -1017,6 +1116,18 @@ export interface components {
             ticket_id: number;
             /** Actor Session Id */
             actor_session_id: string;
+        };
+        /**
+         * ExplainDiffIn
+         * @description How often a person wants a PR's diff explained, or ``null`` to stop.
+         *
+         *     A whole number of minutes, at least one: the cron that acts on it runs once a
+         *     minute, so anything finer could never be honoured, and zero would mean "always"
+         *     rather than "off" — which is what ``null`` is for.
+         */
+        ExplainDiffIn: {
+            /** Interval Minutes */
+            interval_minutes: number | null;
         };
     };
     responses: never;
@@ -1464,6 +1575,42 @@ export interface operations {
             };
         };
     };
+    tracker_api_crons_start_explain_diffs_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
+                };
+            };
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     tracker_api_crons_crons_summary: {
         parameters: {
             query?: never;
@@ -1644,6 +1791,32 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PullRequestPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestItem"];
+                };
+            };
+        };
+    };
+    tracker_api_pull_requests_set_explain_diff_interval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pull_request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExplainDiffIn"];
             };
         };
         responses: {

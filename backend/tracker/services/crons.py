@@ -1,7 +1,14 @@
-"""The cron: one pass over the work this app watches, recorded as a ``CronRun``.
+"""The cron: one run over the work this app watches, recorded as a ``CronRun``.
 
-The command and (later) the API are both thin wrappers over ``start_run`` and
-``execute``, so a run behaves the same however it was triggered.
+A run is one of two kinds (``CronRunKind``). A ``pass`` is the fifteen-minute sweep:
+import tickets, brief them, import pull requests, triage their comments. An
+``explain_diffs`` run is the minute-by-minute check of the PRs someone asked to have
+explained. Both are the same machinery — a row, a detached worker, steps checked
+against their config and isolated from each other — and differ only in which steps
+they run.
+
+The command and the API are both thin wrappers over ``start_run`` and ``execute``, so
+a run behaves the same however it was triggered.
 """
 
 import sys
@@ -12,21 +19,36 @@ from django.utils import timezone
 
 from tracker import models
 from tracker.integrations import github, linear, processes
-from tracker.services import briefs, linear_import, pull_requests, triage
+from tracker.services import (
+    briefs,
+    diff_explanations,
+    linear_import,
+    pull_requests,
+    triage,
+)
 
 
-def start_run(trigger: models.CronRunTrigger | str, pid: int | None = None) -> models.CronRun:
+def start_run(
+    trigger: models.CronRunTrigger | str,
+    pid: int | None = None,
+    kind: models.CronRunKind | str = models.CronRunKind.PASS,
+) -> models.CronRun:
     """Record a run as ``running`` before any work happens, so a crash is still visible."""
-    return models.CronRun.objects.create(trigger=trigger, pid=pid)
+    return models.CronRun.objects.create(trigger=trigger, pid=pid, kind=kind)
 
 
-def running_run() -> models.CronRun | None:
-    """The pass currently in flight, if any.
+def running_run(
+    kind: models.CronRunKind | str = models.CronRunKind.PASS,
+) -> models.CronRun | None:
+    """The run of ``kind`` currently in flight, if any.
 
-    ``one_running_cron_run`` means there is at most one, so callers can treat this as
-    the run rather than as the newest of several.
+    ``one_running_cron_run_per_kind`` means there is at most one per kind, so callers
+    can treat this as the run rather than as the newest of several. A run of the other
+    kind is not in the way: the two are different jobs on different clocks.
     """
-    return models.CronRun.objects.filter(status=models.CronRunStatus.RUNNING).first()
+    return models.CronRun.objects.filter(
+        status=models.CronRunStatus.RUNNING, kind=kind
+    ).first()
 
 
 def reap_stale() -> list[models.CronRun]:
@@ -102,18 +124,20 @@ IMPORT_TICKETS = "import tickets from Linear"
 WRITE_BRIEFS = "write ticket briefs"
 IMPORT_PRS = "import pull requests from GitHub"
 TRIAGE_PRS = "triage pull request comments"
+EXPLAIN_DIFFS = "explain pull request diffs"
 
 STEP_SETTINGS = {
     IMPORT_TICKETS: ("LINEAR_API_KEY", "LINEAR_ASSIGNEE_EMAIL"),
     WRITE_BRIEFS: ("CLAUDE_BIN", "BRIEFS_DIR", "REPO_DIRS"),
     IMPORT_PRS: ("GITHUB_USER", "GITHUB_REPOS"),
     TRIAGE_PRS: ("GITHUB_USER", "REPO_DIRS", "CLAUDE_BIN", "CRON_WORK_DIR"),
+    EXPLAIN_DIFFS: ("CLAUDE_BIN", "REPO_DIRS", "CRON_WORK_DIR"),
 }
 
 REPO_DIRS_SETTING = "REPO_DIRS"
 
 # The steps that run a session inside a checkout. An entry naming a directory that is
-# not there stops these and only these; the rest of the pass never touches a repo.
+# not there stops these and only these; the rest of the run never touches a repo.
 REPO_DIR_STEPS = [
     step for step, names in STEP_SETTINGS.items() if REPO_DIRS_SETTING in names
 ]
@@ -148,19 +172,30 @@ def unusable_repo_dirs() -> list[str]:
     return [path for path in settings.REPO_DIRS.values() if not Path(path).is_dir()]
 
 
+def repo_dir_steps(run: models.CronRun) -> list[str]:
+    """The checkout-bound steps this run would have done, in the order it runs them.
+
+    Only the run's own kind counts: an explain-diffs run that stands down has not
+    skipped the pass's briefs, and an alert saying it had would send a human looking
+    for a pass that never ran.
+    """
+    return [step for step in steps_for(run) if step in REPO_DIR_STEPS]
+
+
 def skip_unusable_repo_dirs(run: models.CronRun, unusable: list[str]) -> models.Alert:
-    """Record, once for the pass, that every checkout-bound step is standing down.
+    """Record, once for the run, that every checkout-bound step is standing down.
 
     Like any other bad config this must not raise and must never fall back to a guessed
     checkout, so the alert names the variable a human has to fix and the paths it points
-    at nowhere. Both steps share the one setting and would otherwise write the same
-    sentence twice, so the alert is written for the run rather than per step.
+    at nowhere. The steps share the one setting and would otherwise write the same
+    sentence once each, so the alert is written for the run rather than per step, and
+    names only the steps of the run's own kind.
     """
     return models.Alert.objects.create(
         kind=models.AlertKind.CRON_ERROR,
         cron_run=run,
         message=(
-            f"Skipped {', '.join(REPO_DIR_STEPS)}: {REPO_DIRS_SETTING} names "
+            f"Skipped {', '.join(repo_dir_steps(run))}: {REPO_DIRS_SETTING} names "
             f"{', '.join(unusable)}, which is not a directory."
         ),
     )
@@ -232,6 +267,7 @@ def check_new_prs(run: models.CronRun) -> list[models.PullRequest]:
                     "head_sha": pull_request.head_sha,
                     "state": pull_request.state,
                     "author": pull_request.author,
+                    "last_pushed_at": pull_request.last_pushed_at,
                 },
             )
             # The conversation is read with the PR: what the reviewers asked for is
@@ -269,10 +305,11 @@ STEP_NOUNS = {
     WRITE_BRIEFS: "brief",
     IMPORT_PRS: "pull request",
     TRIAGE_PRS: "triage",
+    EXPLAIN_DIFFS: "explanation",
 }
 
 # Each step of the pass, in the order it runs.
-STEPS = {
+PASS_STEPS = {
     IMPORT_TICKETS: check_new_tickets,
     # Briefs run after the import, so a ticket born in this pass is briefed in it too.
     WRITE_BRIEFS: briefs.write_briefs,
@@ -282,6 +319,31 @@ STEPS = {
     # pass is answered in the pass that first saw it.
     TRIAGE_PRS: triage.triage_pull_requests,
 }
+
+# The explain-diffs run is one step: it runs every minute, and anything more than
+# checking the marked PRs would be work the pass already does every fifteen.
+EXPLAIN_DIFFS_STEPS = {
+    EXPLAIN_DIFFS: diff_explanations.explain_diffs,
+}
+
+STEPS_BY_KIND = {
+    models.CronRunKind.PASS: PASS_STEPS,
+    models.CronRunKind.EXPLAIN_DIFFS: EXPLAIN_DIFFS_STEPS,
+}
+
+
+# What to do when a step stands down before it starts, for the steps whose work would
+# otherwise be asked for again at once. The explain-diffs trigger starts a run whenever a
+# marked PR is due, so a step that never ran would leave it due and repeat the same
+# skip alert every minute; deferring the due PRs makes it wait out their intervals.
+STAND_DOWN = {
+    EXPLAIN_DIFFS: diff_explanations.defer_due,
+}
+
+
+def steps_for(run: models.CronRun) -> dict:
+    """The steps a run of this kind does, in order."""
+    return STEPS_BY_KIND[run.kind]
 
 
 def counted(count: int, noun: str) -> str:
@@ -295,6 +357,9 @@ def counted(count: int, noun: str) -> str:
 
 def execute(run: models.CronRun) -> models.CronRun:
     """Do the run's work, then close it out.
+
+    Which work is decided by the run's ``kind``: a pass does its four steps, an
+    explain-diffs run its one. Everything below holds for both.
 
     Each step is checked against its config first; an unconfigured step is skipped and
     the pass carries on, so one missing variable never costs the whole run. A checkout
@@ -311,15 +376,17 @@ def execute(run: models.CronRun) -> models.CronRun:
     where its reason belongs.
     """
     dealt_with = []
-    unusable = unusable_repo_dirs()
+    steps = steps_for(run)
+    unusable = unusable_repo_dirs() if any(step in REPO_DIR_STEPS for step in steps) else []
     if unusable:
         skip_unusable_repo_dirs(run, unusable)
-    for step, do_step in STEPS.items():
+    for step, do_step in steps.items():
         missing = missing_settings(step)
         if missing:
             skip_step(run, step, missing)
-            continue
-        if unusable and step in REPO_DIR_STEPS:
+        if missing or (unusable and step in REPO_DIR_STEPS):
+            if step in STAND_DOWN:
+                STAND_DOWN[step](run)
             continue
         try:
             done = do_step(run)

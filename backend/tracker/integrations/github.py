@@ -11,6 +11,7 @@ lets a test see the real argv while no ``gh`` is started.
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from tracker.integrations import processes
 
@@ -23,6 +24,7 @@ PR_FIELDS = (
     "headRefOid",
     "state",
     "author",
+    "commits",
 )
 """Every field a :class:`PullRequestSummary` is made of.
 
@@ -33,6 +35,47 @@ could never be filled — the list is the wire format of a PR row, not a prefere
 
 class GitHubError(RuntimeError):
     """``gh`` could not answer, or answered with something we cannot use."""
+
+
+def _parsed_time(value) -> datetime | None:
+    """One of GitHub's ISO timestamps as an aware UTC datetime, or ``None``.
+
+    GitHub writes ``2026-09-17T19:22:22Z``; the trailing ``Z`` is spelled out as an
+    offset so every Python this app runs on reads it, and anything that is not a
+    timestamp at all is no answer rather than a crash inside an unattended cron.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def last_pushed_at(commits) -> datetime | None:
+    """When the branch was last pushed, as near as GitHub will still say.
+
+    GitHub no longer exposes a push time on a pull request: the push events that
+    carried one are gone from the API ``gh pr`` reads. What it does give is every
+    commit on the branch with its ``committedDate``, and the committer date is reset
+    whenever a commit is rewritten — a rebase, an amend, a squash — which is exactly
+    what a force-push publishes. So the newest committer date across the PR's commits
+    tracks the last push in practice. It is an approximation and is named as one: a
+    push of commits made days earlier reads as days old.
+
+    A PR with no commits has never been pushed to, as far as this can tell, so the
+    answer is ``None`` rather than a guessed moment.
+    """
+    dates = [
+        parsed
+        for commit in commits or []
+        if isinstance(commit, dict)
+        and (parsed := _parsed_time(commit.get("committedDate"))) is not None
+    ]
+    return max(dates) if dates else None
 
 
 @dataclass(frozen=True)
@@ -47,6 +90,9 @@ class PullRequestSummary:
     head_sha: str
     state: str
     author: str
+    # The newest committer date on the branch; see ``last_pushed_at`` for why that
+    # stands in for the push time GitHub no longer reports.
+    last_pushed_at: datetime | None = None
 
     @classmethod
     def from_json(cls, item: dict) -> "PullRequestSummary":
@@ -61,6 +107,7 @@ class PullRequestSummary:
             # ``gh`` shouts ``OPEN``/``MERGED``; the rest of this API speaks lower case.
             state=(item.get("state") or "").lower(),
             author=(item.get("author") or {}).get("login") or "",
+            last_pushed_at=last_pushed_at(item.get("commits")),
         )
 
 

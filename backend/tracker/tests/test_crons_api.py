@@ -4,7 +4,10 @@ import sys
 import httpx
 import pytest
 from django.core.management import call_command
+from django.db import IntegrityError, transaction
 
+from tracker import models
+from tracker.services import crons
 from tracker.tests import fakes
 from tracker.tests.conftest import run_cron
 
@@ -202,3 +205,114 @@ def test_unexpected_problem_in_a_step_is_isolated_to_that_step_and_alerted(
         if alert["kind"] == "cron_error" and expected_in_message in alert["message"]
     ]
     assert len(matching) == 1, alerts
+
+
+def import_and_mark_a_pull_request(client, cron_settings, fake_processes) -> dict:
+    """Import the captured PRs with a GitHub-only pass, and mark one to be explained.
+
+    Linear is left unconfigured so the pass has nothing to brief, and the comment feeds
+    are silent so nothing is triaged; the pass itself runs in-process and is finished
+    by the time this returns, so it is not what any later single-flight check sees.
+    """
+    cron_settings.LINEAR_API_KEY = ""
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+    run_cron(client)
+    pull_request = client.get("/pull-requests").json()[0]
+    marked = client.put(
+        f"/pull-requests/{pull_request['id']}/explain-diff", json={"interval_minutes": 10}
+    )
+    assert marked.status_code == 200, marked.content
+    return marked.json()
+
+
+def test_explain_diffs_trigger_answers_204_and_records_nothing_when_no_pr_is_due(
+    client, cron_settings, fake_processes
+):
+    """A minute cron that found nothing to do leaves no trace (explain-diffs).
+
+    ``POST /crons/explain-diffs/run`` is meant to be hit every minute, so a row per
+    minute that says "nothing was due" would bury the runs that did something. With no
+    PR marked, nothing is due: the answer is 204 with no body, no run is recorded, and
+    no worker is started.
+    """
+    cron_settings.LINEAR_API_KEY = ""
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+    run_cron(client)
+    runs_before = client.get("/crons/runs").json()
+
+    response = client.post("/crons/explain-diffs/run")
+
+    assert response.status_code == 204, response.content
+    assert response.content == b""
+    assert client.get("/crons/runs").json() == runs_before
+    assert fake_processes.popen_calls == []
+
+
+def test_explain_diffs_trigger_starts_one_worker_when_a_pr_is_due_and_joins_it_after(
+    client, cron_settings, fake_processes
+):
+    """A due PR is a run, and the run behaves like a pass's: 202, then 200 to join it.
+
+    The worker is the same ``manage.py run_cron <id>`` a pass is given — the run row
+    already says which kind it is, so the worker needs nothing more than the id.
+    """
+    import_and_mark_a_pull_request(client, cron_settings, fake_processes)
+
+    started = client.post("/crons/explain-diffs/run")
+
+    assert started.status_code == 202, started.content
+    run = started.json()
+    assert run["kind"] == "explain_diffs", run
+    assert run["status"] == "running", run
+    assert run["trigger"] == "api", run
+    assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
+    worker = fake_processes.popen_calls[0]
+    manage_py = str(cron_settings.BASE_DIR / "manage.py")
+    assert worker.argv == [sys.executable, manage_py, "run_cron", str(run["id"])]
+
+    joined = client.post("/crons/explain-diffs/run")
+
+    assert joined.status_code == 200, joined.content
+    assert joined.json()["id"] == run["id"]
+    assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
+
+
+def test_a_pass_and_an_explain_diffs_run_can_be_in_flight_together_but_not_two_of_either(
+    client, cron_settings, fake_processes
+):
+    """Single flight is per kind.
+
+    The two kinds are different jobs on different clocks, so a pass in flight is no
+    reason for the minute's explain-diffs check to wait, nor the other way round: both
+    triggers answer 202 and start their own worker. A second trigger of either kind
+    joins its own run with 200. The header's summary stays about passes, so a minute
+    cron in flight never makes the header claim a pass is running.
+
+    The endpoints check before they insert; the database is the last word, and it
+    refuses a second running row of the same kind while accepting one of the other.
+    """
+    import_and_mark_a_pull_request(client, cron_settings, fake_processes)
+
+    explain = client.post("/crons/explain-diffs/run")
+    assert explain.status_code == 202, explain.content
+    summary = client.get("/crons/summary").json()
+    assert summary["running"] is False, summary
+    assert summary["last_run"]["kind"] == "pass", summary
+
+    sweep = client.post("/crons/run")
+    assert sweep.status_code == 202, sweep.content
+    assert sweep.json()["kind"] == "pass"
+    assert len(fake_processes.popen_calls) == 2, fake_processes.popen_calls
+    summary = client.get("/crons/summary").json()
+    assert summary["running"] is True and summary["last_run"]["id"] == sweep.json()["id"]
+
+    assert client.post("/crons/run").json()["id"] == sweep.json()["id"]
+    assert client.post("/crons/explain-diffs/run").json()["id"] == explain.json()["id"]
+    assert len(fake_processes.popen_calls) == 2, fake_processes.popen_calls
+
+    running = [run for run in client.get("/crons/runs").json() if run["status"] == "running"]
+    assert sorted(run["kind"] for run in running) == ["explain_diffs", "pass"], running
+
+    for kind in (models.CronRunKind.PASS, models.CronRunKind.EXPLAIN_DIFFS):
+        with pytest.raises(IntegrityError), transaction.atomic():
+            crons.start_run(models.CronRunTrigger.COMMAND, kind=kind)

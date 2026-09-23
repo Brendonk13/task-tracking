@@ -20,6 +20,8 @@ type TaskStateIn = components["schemas"]["TaskStateIn"]
 type Alert = components["schemas"]["Alert"]
 type CronRun = components["schemas"]["CronRun"]
 type CronsSummary = components["schemas"]["CronsSummary"]
+type PullRequestItem = components["schemas"]["PullRequestItem"]
+type ExplainDiffIn = components["schemas"]["ExplainDiffIn"]
 
 /** The ten built-in statuses, in the canonical order `GET /api/statuses` returns them. */
 export const BUILT_IN_STATUSES: StatusItem[] = [
@@ -439,6 +441,7 @@ export function makeCronRun(overrides: Partial<CronRun> = {}): CronRun {
     id,
     status: "finished",
     trigger: "api",
+    kind: "pass",
     summary: "",
     error: "",
     pid: null,
@@ -446,6 +449,67 @@ export function makeCronRun(overrides: Partial<CronRun> = {}): CronRun {
     created_at: "2026-09-12T10:00:00Z",
     finished_at: "2026-09-12T10:00:00Z",
     ...overrides,
+  }
+}
+
+/**
+ * Builds a `PullRequestItem` in `mosaic-avantos/avantos`; `id` and `number` are required so a
+ * test always says which PR it means. Defaults to an open PR with no comments, no triage
+ * session, no known push, explain-diff off and no explanation — override what the test is about.
+ */
+export function makePullRequest(
+  overrides: Partial<PullRequestItem> & { id: number; number: number },
+): PullRequestItem {
+  return {
+    repo: "mosaic-avantos/avantos",
+    url: `https://github.com/mosaic-avantos/avantos/pull/${overrides.number}`,
+    title: `Pull request ${overrides.number}`,
+    branch: `brendonkeirle/con-${overrides.number}`,
+    head_sha: "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+    state: "open",
+    author: "Brendonk13",
+    ticket_id: null,
+    comment_count: 0,
+    last_triage_session: null,
+    last_pushed_at: null,
+    explain_diff_interval_minutes: null,
+    explanation: null,
+    ...overrides,
+  }
+}
+
+/**
+ * Stateful handlers for the pull request listing: `GET /api/pull-requests` plus
+ * `PUT /api/pull-requests/:id/explain-diff`. Each PUT records its parsed body with the PR id it
+ * targeted, applies the interval to the in-memory row, and returns that row, so later GETs see
+ * the new setting the way the real backend's do.
+ *
+ * Usage: `const prs = statefulPullRequests([pr]); server.use(...prs.handlers)`.
+ */
+export function statefulPullRequests(initial: PullRequestItem[]) {
+  let rows = initial
+  const intervalRequests: { pullRequestId: number; body: ExplainDiffIn }[] = []
+
+  const handlers = [
+    http.get("/api/pull-requests", () => HttpResponse.json(rows)),
+    http.put("/api/pull-requests/:id/explain-diff", async ({ params, request }) => {
+      const pullRequestId = Number(params.id)
+      const body = (await request.json()) as ExplainDiffIn
+      intervalRequests.push({ pullRequestId, body })
+      const row = rows.find((pr) => pr.id === pullRequestId)
+      if (row === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+      const updated = { ...row, explain_diff_interval_minutes: body.interval_minutes }
+      rows = rows.map((pr) => (pr.id === pullRequestId ? updated : pr))
+      return HttpResponse.json(updated)
+    }),
+  ]
+
+  return {
+    handlers,
+    /** Every `PUT /api/pull-requests/:id/explain-diff` seen, in order, with the PR it targeted. */
+    intervalRequests,
+    /** The rows the "server" would return now. */
+    current: () => rows,
   }
 }
 

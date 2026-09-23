@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Annotated
 
 from ninja import Schema
 from pydantic import Field, field_validator, model_validator
@@ -7,6 +8,7 @@ from pydantic import Field, field_validator, model_validator
 from tracker.models import (
     FINISHED_TASK_STATES,
     AlertKind,
+    CronRunKind,
     CronRunStatus,
     CronRunTrigger,
     Priority,
@@ -408,6 +410,9 @@ class CronRun(Schema):
     id: int
     status: CronRunStatus
     trigger: CronRunTrigger
+    # ``pass`` for the fifteen-minute sweep, ``explain_diffs`` for the minute check of
+    # marked PRs; single flight holds per kind.
+    kind: CronRunKind
     summary: str
     error: str
     pid: int | None
@@ -454,6 +459,21 @@ class AlertsSummary(Schema):
     undismissed_count: int
 
 
+class DiffExplanationRef(Schema):
+    """Enough of a PR's explanation to link to it and to tell whether it is stale.
+
+    The HTML itself comes from the explanation endpoint. ``head_sha`` is the commit the
+    explanation describes, so a reader comparing it with the PR's own ``head_sha`` can
+    see that a push has landed since it was written.
+    """
+
+    head_sha: str
+    updated_at: datetime
+    # The session that wrote it, as the whole actor so the row can offer to resume the
+    # transcript; null once that session row is gone.
+    session: Actor | None
+
+
 class PullRequestItem(Schema):
     """A pull request as this app last saw it on GitHub.
 
@@ -479,6 +499,30 @@ class PullRequestItem(Schema):
     # an id: the PR row names it and offers to resume its transcript (A1). Null until
     # one has triaged it.
     last_triage_session: Actor | None = None
+    # When the branch was last pushed, approximated by the newest committer date on it
+    # because GitHub no longer reports a push time. Null until an import has read it.
+    last_pushed_at: datetime | None = None
+    # How often, in minutes, the explain-diffs cron looks at this PR; null means off.
+    explain_diff_interval_minutes: int | None = None
+    # The latest explanation of this PR's diff; null until one has been written.
+    explanation: DiffExplanationRef | None = None
+
+    @staticmethod
+    def resolve_explanation(obj):
+        # Reverse one-to-one: Django raises (an AttributeError subclass) when the PR has
+        # no explanation, which is the common case, so it is read as "none".
+        return getattr(obj, "explanation", None)
+
+
+class ExplainDiffIn(Schema):
+    """How often a person wants a PR's diff explained, or ``null`` to stop.
+
+    A whole number of minutes, at least one: the cron that acts on it runs once a
+    minute, so anything finer could never be honoured, and zero would mean "always"
+    rather than "off" — which is what ``null`` is for.
+    """
+
+    interval_minutes: Annotated[int, Field(ge=1)] | None
 
 
 class PullRequestPatch(Schema):

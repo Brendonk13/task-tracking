@@ -12,6 +12,8 @@ type Actor = components["schemas"]["Actor"]
 type CommentIn = components["schemas"]["CommentIn"]
 type StatusChangeIn = components["schemas"]["StatusChangeIn"]
 type NeedsHumanEyesIn = components["schemas"]["NeedsHumanEyesIn"]
+type TicketAutomations = components["schemas"]["TicketAutomations"]
+type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]
 type Task = components["schemas"]["Task"]
 type TaskDetail = components["schemas"]["TaskDetail"]
 type TaskHistoryEntry = components["schemas"]["TaskHistoryEntry"]
@@ -57,6 +59,7 @@ export function makeTicket(overrides: Partial<TicketListItem> = {}): TicketListI
     linear_identifier: null,
     linear_state_name: "",
     linear_state_type: "",
+    automations: { ticket_brief: true, pr_triage: true, explain_diff: true },
     parent_id: null,
     created_at: "2026-09-12T10:00:00Z",
     updated_at: "2026-09-12T10:00:00Z",
@@ -155,6 +158,13 @@ export function makeTicketDetail(overrides: Partial<TicketDetail> = {}): TicketD
   }
 }
 
+/** What each automation is called in a timeline sentence, the way the backend words it. */
+const AUTOMATION_SENTENCE_LABEL: Record<keyof TicketAutomations, string> = {
+  ticket_brief: "ticket briefs",
+  pr_triage: "PR comment triage",
+  explain_diff: "diff explanations",
+}
+
 /** The reserved human actor (memo A1). */
 export const HUMAN_ACTOR: Actor = { session_id: "human", name: "human", directory: null }
 
@@ -173,6 +183,7 @@ export function statefulTicketDetail(initial: TicketDetail) {
   const commentRequests: CommentIn[] = []
   const statusRequests: StatusChangeIn[] = []
   const flagRequests: NeedsHumanEyesIn[] = []
+  const automationRequests: TicketAutomationsIn[] = []
   const taskRequests: TaskCreate[] = []
   const taskStateRequests: { taskId: number; body: TaskStateIn }[] = []
   /** Per-task history, keyed by task id; `GET /api/tasks/:id` joins it onto the embedded task. */
@@ -304,6 +315,28 @@ export function statefulTicketDetail(initial: TicketDetail) {
       }
       return HttpResponse.json(detail)
     }),
+    http.patch(`/api/tickets/${initial.id}/automations`, async ({ request }) => {
+      const body = (await request.json()) as TicketAutomationsIn
+      automationRequests.push(body)
+      // One field_change per switch that actually moved; asking for what is already so is a no-op.
+      for (const key of Object.keys(AUTOMATION_SENTENCE_LABEL) as (keyof TicketAutomations)[]) {
+        const value = body[key]
+        if (value === undefined || value === null || detail.automations[key] === value) continue
+        const entry = makeTimelineEntry({
+          kind: "field_change",
+          actor: HUMAN_ACTOR,
+          body: `human turned ${value ? "on" : "off"} ${AUTOMATION_SENTENCE_LABEL[key]}`,
+          created_at: nextCreatedAt(),
+        })
+        detail = {
+          ...detail,
+          automations: { ...detail.automations, [key]: value },
+          timeline: [...detail.timeline, entry],
+          updated_at: entry.created_at,
+        }
+      }
+      return HttpResponse.json(detail)
+    }),
   ]
 
   return {
@@ -314,6 +347,8 @@ export function statefulTicketDetail(initial: TicketDetail) {
     statusRequests,
     /** Parsed bodies of every `POST .../needs-human-eyes` seen, in order. */
     flagRequests,
+    /** Parsed bodies of every `PATCH .../automations` seen, in order. */
+    automationRequests,
     /** Parsed bodies of every `POST /api/tickets/:id/tasks` seen, in order. */
     taskRequests,
     /** Every `POST /api/tasks/:id/state` seen, in order, with the task id it targeted. */

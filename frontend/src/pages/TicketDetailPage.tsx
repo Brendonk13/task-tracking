@@ -13,6 +13,7 @@ import {
 import { ResumeSessionButton } from "@/components/sessions/ResumeSessionButton"
 import { PullRequestList } from "@/components/tickets/PullRequestList"
 import { TaskList } from "@/components/tickets/TaskList"
+import { TicketAutomations } from "@/components/tickets/TicketAutomations"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -327,6 +328,8 @@ export function TicketDetailPage() {
       <TaskList ticket={ticket} />
 
       <PullRequestList ticket={ticket} />
+
+      <TicketAutomations ticket={ticket} />
 
       <section aria-label="Change status" className="border-t pt-3">
         <StatusForm ticket={ticket} />

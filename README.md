@@ -177,6 +177,28 @@ and writes a `cron_error` alert naming the variables; a step that raises writes 
 still ends `finished`, with a `summary` like `2 tickets, 1 brief, 3 pull requests, 1
 triage` counting only the steps that actually ran.
 
+### Excluding a ticket from an automation
+
+Each ticket has one switch for each thing the cron does to it without being asked. All
+switches are on for a new ticket. Set one to off and the cron does not do that job for
+that ticket. The ticket page shows them as checkboxes under "Automations";
+`PATCH /api/tickets/{id}/automations` sets them.
+
+| Switch | When it is off |
+|---|---|
+| `ticket_brief` | The brief step does not offer the ticket: it starts no `/ticket-brief` session and does not record a brief that is already in `BRIEFS_DIR`. |
+| `pr_triage` | The triage step does not start a session for the ticket's PRs. The import still stores their comments, and the comments stay pending. |
+| `explain_diff` | The explain-diffs run does not check the ticket's PRs, whatever interval they have. They do not count as due, so they do not start a run. The interval stays as you set it. |
+
+No work is dropped. Set the switch to on again and the next run does the work that
+waited: the ticket is briefed if it is still in Todo with no brief, the pending comments
+are triaged, and a marked PR is due at once if its interval ran out in the meantime.
+
+A switch stops only what the cron does on its own. A commit range that a person asks for
+on the ticket page is still explained when `explain_diff` is off, because the request
+came from a person. A PR that is not linked to a ticket has no switches, so the cron does
+every job for it.
+
 ### Explaining PR diffs
 
 A person marks a PR on the ticket page with an explain-diff interval in minutes. An
@@ -475,9 +497,14 @@ curl -s http://localhost:8000/api/statuses
 Two response shapes are used. `TicketListItem` is one row of the list:
 
 ```
-id, title, priority, status, needs_human_eyes, linear_url, linear_identifier, project,
-labels, parent_id, created_at, updated_at
+id, title, priority, status, needs_human_eyes, linear_url, linear_identifier,
+linear_state_name, linear_state_type, automations, project, labels, parent_id, created_at,
+updated_at
 ```
+
+`automations` is `{ticket_brief, pr_triage, explain_diff}`, one boolean for each job the
+cron does to a ticket on its own; all `true` until somebody sets one to off (see
+"Excluding a ticket from an automation").
 
 `linear_identifier` is the Linear key (`CON-7`), stored uppercase and unique. It is set by
 the ticket import, or by the import adopting a ticket somebody raised by hand; the API
@@ -574,6 +601,7 @@ curl -s 'http://localhost:8000/api/tickets?status=blocked&status=needs-help'
     "linear_identifier": null,
     "linear_state_name": "",
     "linear_state_type": "",
+    "automations": { "ticket_brief": true, "pr_triage": true, "explain_diff": true },
     "project": "avantos",
     "labels": ["ai", "docs"],
     "created_at": "2026-09-13T04:21:36.835Z",
@@ -841,6 +869,42 @@ curl -s -X POST http://localhost:8000/api/tickets/1/needs-human-eyes -H 'Content
 
 Clearing it from the UI (`actor_session_id: "human"`, `value: false`) appends
 `human cleared needs human eyes`.
+
+#### `PATCH /api/tickets/{id}/automations`
+
+Set the ticket's automation switches (see "Excluding a ticket from an automation"). Body:
+`ticket_brief`, `pr_triage`, `explain_diff` (each a boolean, each optional) and
+`actor_session_id` (required). A key you leave out is not changed. Each switch that
+changes writes a `field_change` entry with body `<name> turned off <job>` or
+`<name> turned on <job>`, where `<job>` is `ticket briefs`, `PR comment triage` or
+`diff explanations`. A switch set to the value it already has writes nothing.
+
+`422` when a switch is `null` or not a boolean.
+
+```bash
+curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Type: application/json' \
+  -d '{"pr_triage":false,"actor_session_id":"human"}'
+```
+
+```json
+{
+  "id": 1,
+  "automations": { "ticket_brief": true, "pr_triage": false, "explain_diff": true },
+  "timeline": [
+    {
+      "id": 8,
+      "kind": "field_change",
+      "actor": { "session_id": "human", "name": "human", "directory": null },
+      "body": "human turned off PR comment triage",
+      "created_at": "2026-09-13T04:21:36.890Z",
+      "from_status": null,
+      "to_status": null,
+      "reason": null
+    }
+  ],
+  "...": "..."
+}
+```
 
 #### `GET /api/tickets/{id}/brief`
 
@@ -1370,11 +1434,12 @@ task-tracking/
       api/tickets.py, sessions.py, statuses.py, tasks.py, crons.py, alerts.py, pull_requests.py
       services/actors.py, tags.py, names.py, tasks.py (DAG checks), changes.py,
         tickets.py, sessions.py, crons.py, briefs.py, pull_requests.py, triage.py,
-        diff_explanations.py
+        diff_explanations.py, automations.py (the per-ticket switches)
       integrations/             # the wire: linear.py, github.py, claude_runner.py, processes.py
       management/commands/run_cron.py
       migrations/               # 0007 seeds the ten built-in statuses; 0016 adds the cron models;
-                                # 0017 adds run kinds, PR last push and diff explanations
+                                # 0017 adds run kinds, PR last push and diff explanations;
+                                # 0020 adds the per-ticket automation switches
       tests/                    # pytest, HTTP through ninja's TestClient
   frontend/                     # Vite + React 19 + TypeScript + Tailwind + shadcn, managed by pnpm
     openapi.json                # exported from the backend by make gen-api (gitignored)
@@ -1384,7 +1449,8 @@ task-tracking/
       api/client.ts             # openapi-fetch client typed by schema.d.ts
       api/hooks/                # react-query hooks, one file per resource
       components/layout/        # AppShell, Sidebar (badges from /api/tickets/summary and /api/alerts/summary)
-      components/tickets/       # TicketBadges, StatusFilter, TaskList, PullRequestList
+      components/tickets/       # TicketBadges, StatusFilter, TaskList, PullRequestList,
+                                # PullRequestCommits, TicketAutomations
       components/crons/         # RunCronsButton
       components/sessions/      # ResumeSessionButton
       pages/                    # TicketListPage, TicketDetailPage, SessionsPage, AlertsPage

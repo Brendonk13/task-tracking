@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from tracker import models
 from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
-from tracker.services import sessions
+from tracker.services import automations, sessions
 from tracker.services import tasks as task_service
 from tracker.services import tickets as ticket_service
 
@@ -627,12 +627,16 @@ def pull_requests_needing_triage():
 
     Only open ones: a merged or closed PR's conversation is over, and triaging it would
     produce work on code that has already shipped.
+
+    Not the PRs of a ticket whose triage a person switched off. Their comments are
+    still imported and stay pending — nothing marks them settled — so switching triage
+    back on hands them to the next pass.
     """
     return [
         pull_request
         for pull_request in models.PullRequest.objects.filter(
             state=models.PullRequestState.OPEN
-        )
+        ).exclude(automations.pull_requests_off(models.Automation.PR_TRIAGE))
         if pending_comments(pull_request)
     ]
 

@@ -1140,3 +1140,116 @@ describe("TicketDetailPage tasks", () => {
     expect(screen.getByRole("textbox", { name: /new task/i })).toHaveValue("Expose the API")
   })
 })
+
+// Automations convention: an "Automations" section (heading level 2) with one checkbox per cron
+// automation, labelled "Ticket brief", "PR comment triage" and "Diff explanations"; checked
+// means on. Clicking one PATCHes /api/tickets/{id}/automations with only that key plus
+// actor_session_id "human", and the response (the updated detail) re-renders the page. Turning
+// explain_diff off does not touch any PR's interval; a PR row that has an interval says the
+// cron is paused for it instead.
+describe("TicketDetailPage automations", () => {
+  beforeEach(() => {
+    server.use(statusesHandler())
+  })
+
+  const ALL_ON = { ticket_brief: true, pr_triage: true, explain_diff: true }
+
+  it("shows every automation checked for a ticket that has switched none off", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
+    renderDetail(7)
+
+    const section = await screen.findByRole("region", { name: "Automations" })
+    const boxes = within(section).getAllByRole("checkbox")
+    expect(boxes).toHaveLength(3)
+    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
+    expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
+    expect(within(section).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+  })
+
+  it("shows a switch that is off as unchecked", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automations: { ...ALL_ON, ticket_brief: false },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const section = await screen.findByRole("region", { name: "Automations" })
+    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).not.toBeChecked()
+    expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
+    expect(within(section).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+  })
+
+  it('unchecking one sends only that key with actor_session_id "human" and it reads off', async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const section = await screen.findByRole("region", { name: "Automations" })
+    await user.click(within(section).getByRole("checkbox", { name: "PR comment triage" }))
+
+    await waitFor(() => expect(ticket.automationRequests).toHaveLength(1))
+    expect(ticket.automationRequests[0]).toEqual({ pr_triage: false, actor_session_id: "human" })
+
+    await waitFor(() =>
+      expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked(),
+    )
+    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
+    const timeline = screen.getByRole("list", { name: /timeline/i })
+    const [event] = within(timeline).getAllByRole("listitem")
+    expect(event).toHaveAttribute("data-kind", "field_change")
+    expect(event).toHaveTextContent("human turned off PR comment triage")
+  })
+
+  function renderWithPullRequests(automations: typeof ALL_ON) {
+    const prs = statefulPullRequests([
+      makePullRequest({ id: 101, number: 42, explain_diff_interval_minutes: 15 }),
+      makePullRequest({ id: 102, number: 43, explain_diff_interval_minutes: null }),
+    ])
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automations,
+          pull_requests: (
+            [
+              [101, 42],
+              [102, 43],
+            ] as const
+          ).map(([id, number]) => ({
+            id,
+            number,
+            url: `https://github.com/mosaic-avantos/avantos/pull/${number}`,
+            state: "open",
+          })),
+        }),
+      ),
+      ...prs.handlers,
+    )
+    renderDetail(7)
+  }
+
+  it("says diff explanations are paused on a PR that has an interval while the ticket has them off", async () => {
+    renderWithPullRequests({ ...ALL_ON, explain_diff: false })
+
+    const list = await screen.findByRole("list", { name: /^pull requests$/i })
+    const [withInterval, withoutInterval] = within(list).getAllByRole("listitem")
+    expect(withInterval).toHaveTextContent("Paused: diff explanations are off for this ticket.")
+    // The interval stays editable, so switching the automation back on picks it up as it was.
+    expect(within(withInterval!).getByLabelText("Explain-diff interval (minutes)")).toBeEnabled()
+    expect(withoutInterval).not.toHaveTextContent(/paused/i)
+  })
+
+  it("says nothing is paused while the ticket has diff explanations on", async () => {
+    renderWithPullRequests(ALL_ON)
+
+    const list = await screen.findByRole("list", { name: /^pull requests$/i })
+    expect(list).not.toHaveTextContent(/paused/i)
+  })
+})

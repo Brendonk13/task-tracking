@@ -13,7 +13,7 @@ from ninja.responses import Status
 
 from tracker import models, schemas
 from tracker.integrations import linear
-from tracker.services import actors, changes, linear_import, tags
+from tracker.services import actors, automations, changes, linear_import, tags
 from tracker.services import tasks as task_service
 from tracker.services import tickets as ticket_service
 
@@ -236,6 +236,27 @@ def set_needs_human_eyes(request, ticket_id: int, payload: schemas.NeedsHumanEye
     ticket_service.set_needs_human_eyes(
         ticket, payload.value, payload.actor_session_id, actor["name"], payload.reason
     )
+    return _detail(ticket.id)
+
+
+@router.patch("/{int:ticket_id}/automations", response=schemas.TicketDetail)
+def set_automations(request, ticket_id: int, payload: schemas.TicketAutomationsIn):
+    """Switch what the cron does to this ticket on its own, one key per automation.
+
+    Every automation is on until it is switched off here. Off is read by the cron's own
+    steps (``services.automations``): the ticket is passed over for that one job and
+    everything else about it carries on. It is a ticket write like any other — it names
+    its actor, and each switch that moved is a timeline entry — so "why was this never
+    triaged?" has an answer on the ticket itself.
+    """
+    ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
+    wanted = {
+        models.Automation(key): value
+        for key, value in payload.dict(
+            exclude_unset=True, exclude={"actor_session_id"}
+        ).items()
+    }
+    automations.switch(ticket, wanted, payload.actor_session_id, actor["name"])
     return _detail(ticket.id)
 
 

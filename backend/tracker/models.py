@@ -80,6 +80,24 @@ class Status(models.Model):
     position = models.PositiveIntegerField(null=True, blank=True)
 
 
+class Automation(models.TextChoices):
+    """What the cron does to a ticket unasked, each of which one ticket can switch off.
+
+    The cron treats every ticket alike, and that is wrong for some of them: a ticket
+    somebody else is really driving does not want its review comments triaged, and one
+    that is understood already does not want a paid brief. So each automation has a
+    switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+
+    Only standing work is listed here — what happens because a clock ticked. Something
+    a person asks for by name (a commit range explained, a Linear URL imported) is not
+    an automation and has no switch: asking was the request.
+    """
+
+    TICKET_BRIEF = "ticket_brief"
+    PR_TRIAGE = "pr_triage"
+    EXPLAIN_DIFF = "explain_diff"
+
+
 class Ticket(models.Model):
     title = models.CharField(max_length=500)
     # One level only: a ticket with a parent may not itself be a parent. The API
@@ -107,6 +125,12 @@ class Ticket(models.Model):
         Status, null=True, blank=True, on_delete=models.PROTECT, related_name="tickets"
     )
     needs_human_eyes = models.BooleanField(default=False)
+    # One switch per ``Automation``, named ``auto_<value>`` (``services.automations``
+    # reads them by that name). On by default: off is something a person chose for
+    # this ticket, and the cron then passes the ticket over for that one job.
+    auto_ticket_brief = models.BooleanField(default=True)
+    auto_pr_triage = models.BooleanField(default=True)
+    auto_explain_diff = models.BooleanField(default=True)
     tags = models.ManyToManyField(Tag, related_name="tickets", blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

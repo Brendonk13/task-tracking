@@ -146,6 +146,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tickets/{ticket_id}/automations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Set Automations
+         * @description Switch what the cron does to this ticket on its own, one key per automation.
+         *
+         *     Every automation is on until it is switched off here. Off is read by the cron's own
+         *     steps (``services.automations``): the ticket is passed over for that one job and
+         *     everything else about it carries on. It is a ticket write like any other — it names
+         *     its actor, and each switch that moved is a timeline entry — so "why was this never
+         *     triaged?" has an answer on the ticket itself.
+         */
+        patch: operations["tracker_api_tickets_set_automations"];
+        trace?: never;
+    };
     "/api/tickets/{ticket_id}/tasks": {
         parameters: {
             query?: never;
@@ -628,6 +654,21 @@ export interface components {
          */
         TaskState: "todo" | "in_progress" | "done" | "cancelled";
         /**
+         * TicketAutomations
+         * @description Which of the cron's automations are on for a ticket: one field per ``Automation``.
+         *
+         *     All ``true`` until a person switches one off. Off means the cron passes this ticket
+         *     over for that job; nothing is dropped, so switching it back on picks the work up.
+         */
+        TicketAutomations: {
+            /** Ticket Brief */
+            ticket_brief: boolean;
+            /** Pr Triage */
+            pr_triage: boolean;
+            /** Explain Diff */
+            explain_diff: boolean;
+        };
+        /**
          * TicketBrief
          * @description Where a ticket's brief was written; the bytes come from the brief endpoint.
          */
@@ -656,6 +697,7 @@ export interface components {
             linear_state_name: string;
             /** Linear State Type */
             linear_state_type: string;
+            automations: components["schemas"]["TicketAutomations"];
             /** Project */
             project: string | null;
             /** Labels */
@@ -704,6 +746,7 @@ export interface components {
             linear_state_name: string;
             /** Linear State Type */
             linear_state_type: string;
+            automations: components["schemas"]["TicketAutomations"];
             /** Project */
             project: string | null;
             /** Labels */
@@ -874,6 +917,22 @@ export interface components {
             value: boolean;
             /** Reason */
             reason?: string | null;
+            /** Actor Session Id */
+            actor_session_id: string;
+        };
+        /**
+         * TicketAutomationsIn
+         * @description The switches to move, per key; one left out is left as it is.
+         *
+         *     A switch is on or off, so ``null`` is refused rather than read as either.
+         */
+        TicketAutomationsIn: {
+            /** Ticket Brief */
+            ticket_brief?: boolean | null;
+            /** Pr Triage */
+            pr_triage?: boolean | null;
+            /** Explain Diff */
+            explain_diff?: boolean | null;
             /** Actor Session Id */
             actor_session_id: string;
         };
@@ -1525,6 +1584,32 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["NeedsHumanEyesIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_set_automations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TicketAutomationsIn"];
             };
         };
         responses: {

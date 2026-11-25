@@ -275,6 +275,27 @@ describe("TicketListPage", () => {
     expect(currentLocation().pathname).toBe("/")
   })
 
+  // Automations convention: a row whose ticket has any cron automation switched off carries an
+  // outline badge reading "automations off" whose title names what is off, by its label. A
+  // ticket with everything on shows no badge.
+  it("marks a ticket with an automation off, naming which on hover", async () => {
+    const partlyOff = makeTicket({
+      id: 4,
+      title: "Quiet ticket",
+      automations: { ticket_brief: true, pr_triage: false, explain_diff: false },
+    })
+    server.use(ticketsHandler([fixLogin, partlyOff]))
+    renderWithProviders(<TicketListPage />)
+
+    await screen.findByText("Quiet ticket")
+    const badge = within(screen.getByRole("row", { name: /quiet ticket/i })).getByText(
+      "automations off",
+    )
+    expect(badge).toHaveAttribute("title", "Off: PR comment triage, Diff explanations")
+    const allOnRow = screen.getByRole("row", { name: /fix login/i })
+    expect(within(allOnRow).queryByText("automations off")).toBeNull()
+  })
+
   // Empty-state convention: when the list request returns no tickets the page shows the literal
   // "No tickets match these filters." and renders no ticket rows (a header-only table or no
   // table at all are both fine).

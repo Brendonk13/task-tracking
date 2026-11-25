@@ -116,3 +116,18 @@ export function useSetNeedsHumanEyes(id: number) {
       }),
   )
 }
+
+export type TicketAutomations = components["schemas"]["TicketAutomations"]
+export type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]
+
+/** Sends only the switches being moved; the backend leaves every other one as it is. */
+export function useSetTicketAutomations(id: number) {
+  return useTicketMutation(
+    id,
+    (changes: Partial<TicketAutomations>) =>
+      api.PATCH("/api/tickets/{ticket_id}/automations", {
+        params: { path: { ticket_id: id } },
+        body: { ...changes, actor_session_id: HUMAN } satisfies TicketAutomationsIn,
+      }),
+  )
+}

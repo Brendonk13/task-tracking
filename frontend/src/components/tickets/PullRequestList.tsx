@@ -100,9 +100,12 @@ function ExplainDiffIntervalInput({ pullRequest }: { pullRequest: PullRequest })
 function PullRequestRow({
   pullRequest,
   listed,
+  explainDiffOn,
 }: {
   pullRequest: TicketPullRequest
   listed: PullRequest | undefined
+  /** The ticket's explain-diff switch; off means the cron skips this PR whatever its interval. */
+  explainDiffOn: boolean
 }) {
   const commentCount = listed?.comment_count ?? 0
   const session = listed?.last_triage_session ?? null
@@ -163,6 +166,11 @@ function PullRequestRow({
           pullRequest={listed}
         />
       )}
+      {!explainDiffOn && listed?.explain_diff_interval_minutes != null && (
+        <span className="text-muted-foreground">
+          Paused: diff explanations are off for this ticket.
+        </span>
+      )}
       <PullRequestCommits pullRequestId={pullRequest.id} />
     </li>
   )
@@ -196,6 +204,7 @@ export function PullRequestList({ ticket }: { ticket: TicketDetail }) {
               key={pullRequest.id}
               pullRequest={pullRequest}
               listed={byId.get(pullRequest.id)}
+              explainDiffOn={ticket.automations.explain_diff}
             />
           ))}
         </ul>

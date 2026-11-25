@@ -29,7 +29,7 @@ from django.utils import timezone
 from tracker import models
 from tracker.integrations import github
 from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
-from tracker.services import commit_ranges, sessions
+from tracker.services import automations, commit_ranges, sessions
 
 EXPLAIN_MODEL = "opus"
 EXPLAIN_EFFORT = "medium"
@@ -265,6 +265,11 @@ def pull_requests_due(now: datetime) -> list[models.PullRequest]:
     timestamp is not something SQLite spells the same way as anything else; the set is a
     handful of rows a person marked by hand.
 
+    Not the PRs of a ticket whose diff explanations a person switched off: the ticket's
+    switch outranks the PR's interval. The interval and the last check are left as they
+    are, so the PR is due again as soon as the ticket is switched back on. Because this
+    is also what ``work_due`` counts, a switched-off PR starts no run at all.
+
     The PR that has waited longest comes first — never checked, then oldest check — so
     that when a run's allowance is spent, what is left over is what was looked at most
     recently, and the next run starts with what this one could not reach.
@@ -274,7 +279,9 @@ def pull_requests_due(now: datetime) -> list[models.PullRequest]:
         for pull_request in models.PullRequest.objects.filter(
             state=models.PullRequestState.OPEN,
             explain_diff_interval_minutes__isnull=False,
-        ).select_related("ticket")
+        )
+        .exclude(automations.pull_requests_off(models.Automation.EXPLAIN_DIFF))
+        .select_related("ticket")
         if is_due(pull_request, now)
     ]
     return sorted(
@@ -316,7 +323,8 @@ def work_due(now: datetime) -> bool:
 
     Either a marked PR's interval has run out or a person has asked for a range. A
     pending range does not wait for any interval — asking is the request — and it does
-    not need its PR to be marked at all.
+    not need its PR to be marked at all, nor its ticket to have diff explanations
+    switched on: that switch is for what the cron does unasked.
     """
     return bool(pull_requests_due(now)) or pending_ranges().exists()
 

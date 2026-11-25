@@ -19,7 +19,7 @@ from tracker.models import (
     TaskState,
     TimelineKind,
 )
-from tracker.services import actors, tags
+from tracker.services import actors, automations, tags
 
 
 class SessionIn(Schema):
@@ -202,6 +202,41 @@ class TimelineEntry(Schema):
         return pre_resolved or actors.actor_view(obj.actor_session_id)
 
 
+class TicketAutomations(Schema):
+    """Which of the cron's automations are on for a ticket: one field per ``Automation``.
+
+    All ``true`` until a person switches one off. Off means the cron passes this ticket
+    over for that job; nothing is dropped, so switching it back on picks the work up.
+    """
+
+    # Writing a brief for the ticket while it sits in Linear's Todo.
+    ticket_brief: bool
+    # Triaging the review comments on the ticket's pull requests.
+    pr_triage: bool
+    # Re-explaining the diff of the ticket's pull requests on their interval.
+    explain_diff: bool
+
+
+class TicketAutomationsIn(Schema):
+    """The switches to move, per key; one left out is left as it is.
+
+    A switch is on or off, so ``null`` is refused rather than read as either.
+    """
+
+    ticket_brief: bool | None = None
+    pr_triage: bool | None = None
+    explain_diff: bool | None = None
+    actor_session_id: str
+
+    @model_validator(mode="after")
+    def reject_null(self):
+        # As in ``TicketPatch``: keys sent explicitly are read from model_fields_set.
+        nulled = [k for k in self.model_fields_set if getattr(self, k) is None]
+        if nulled:
+            raise ValueError(f"{', '.join(sorted(nulled))}: null is not allowed")
+        return self
+
+
 class TicketRef(Schema):
     """Just enough of a ticket to render a link to it."""
 
@@ -221,6 +256,8 @@ class TicketListItem(Schema):
     # blank for a ticket raised here. Read-only: Linear is where the column is moved.
     linear_state_name: str
     linear_state_type: str
+    # What the cron may do to this ticket on its own; all on unless switched off.
+    automations: TicketAutomations
     project: str | None
     labels: list[str]
     parent_id: int | None
@@ -230,6 +267,10 @@ class TicketListItem(Schema):
     @staticmethod
     def resolve_status(obj) -> str | None:
         return obj.status.name if obj.status else None
+
+    @staticmethod
+    def resolve_automations(obj) -> dict[str, bool]:
+        return automations.state(obj)
 
     @staticmethod
     def resolve_project(obj) -> str | None:

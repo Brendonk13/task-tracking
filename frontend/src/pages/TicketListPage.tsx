@@ -1,8 +1,9 @@
 import { TriangleAlert } from "lucide-react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
-import { useTickets, type TicketListQuery } from "@/api/hooks/tickets"
+import { useTickets, type TicketAutomations, type TicketListQuery } from "@/api/hooks/tickets"
 import { StatusFilter } from "@/components/tickets/StatusFilter"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
+import { Badge } from "@/components/ui/badge"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import {
@@ -13,6 +14,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { automationsOff } from "@/lib/automations"
 import { cn } from "@/lib/utils"
 
 type SortField = NonNullable<TicketListQuery["sort"]>
@@ -25,6 +27,21 @@ const sortOptions: { value: SortField; label: string }[] = [
 
 function isSortField(value: string | null): value is SortField {
   return sortOptions.some((option) => option.value === value)
+}
+
+/** Marks a row the cron partly skips; everything on shows nothing. */
+function AutomationsOffBadge({ automations }: { automations: TicketAutomations }) {
+  const off = automationsOff(automations)
+  if (off.length === 0) return null
+  return (
+    <Badge
+      variant="outline"
+      title={`Off: ${off.join(", ")}`}
+      className="ml-2 font-normal text-muted-foreground"
+    >
+      automations off
+    </Badge>
+  )
 }
 
 export function TicketListPage() {
@@ -165,6 +182,7 @@ export function TicketListPage() {
                   >
                     {ticket.title}
                   </Link>
+                  <AutomationsOffBadge automations={ticket.automations} />
                 </TableCell>
                 <TableCell>
                   <PriorityBadge priority={ticket.priority} />

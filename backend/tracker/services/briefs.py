@@ -13,7 +13,7 @@ from django.conf import settings
 from tracker import models
 from tracker.integrations import linear
 from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
-from tracker.services import sessions
+from tracker.services import automations, sessions
 
 BRIEF_MODEL = "opus"
 BRIEF_EFFORT = "high"
@@ -126,9 +126,14 @@ def tickets_needing_brief():
     otherwise a still-running or failed session would be started again on the next
     pass, and a ticket briefed some other way (adopted from disk, say) would be briefed
     a second time.
+
+    A ticket whose briefs a person switched off is not offered at all, neither to a
+    session nor to adoption from disk. It still has no brief, so switching them back on
+    puts it straight back in this set.
     """
     return (
         models.Ticket.objects.filter(
+            automations.tickets_on(models.Automation.TICKET_BRIEF),
             linear_identifier__isnull=False,
             linear_state_type=linear.TODO_STATE_TYPE,
             brief__isnull=True,

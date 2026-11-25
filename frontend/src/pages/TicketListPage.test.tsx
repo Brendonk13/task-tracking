@@ -33,6 +33,10 @@ const askVendor = makeTicket({
 // Needs-human-eyes convention: a role="switch" named "Needs human eyes"; flagged rows
 // contain an alert icon with aria-label "Needs human eyes", unflagged rows do not.
 //
+// Backlog convention: a role="switch" named "Show backlog", off by default. Off sends
+// `backlog=false` so tickets whose Linear issue is in the backlog are hidden; on drops the
+// param so every ticket comes back. On is kept in the URL as `show_backlog=true`.
+//
 // Sort convention: a native <select aria-label="Sort by"> whose option values are the API
 // sort fields (created_at, updated_at, priority).
 //
@@ -129,6 +133,53 @@ describe("TicketListPage", () => {
 
     const flaggedRow = screen.getByRole("row", { name: /ask vendor/i })
     expect(within(flaggedRow).getByLabelText(/needs human eyes/i)).toBeInTheDocument()
+  })
+
+  it("hides backlog tickets by default and the Show backlog toggle brings them back", async () => {
+    const user = userEvent.setup()
+    const queries = recordSearchParams("/api/tickets")
+    const someday = makeTicket({
+      id: 4,
+      title: "Someday maybe",
+      linear_state_name: "Backlog",
+      linear_state_type: "backlog",
+    })
+    server.use(ticketsHandler(filterTickets([fixLogin, someday])))
+    renderWithProviders(
+      <>
+        <TicketListPage />
+        <LocationProbe />
+      </>,
+    )
+
+    // The very first request already asks the backend to leave the backlog out.
+    await screen.findByText("Fix login")
+    expect(queries[0]?.get("backlog")).toBe("false")
+    expect(screen.queryByText("Someday maybe")).toBeNull()
+    const toggle = screen.getByRole("switch", { name: /show backlog/i })
+    expect(toggle).not.toBeChecked()
+
+    await user.click(toggle)
+
+    await waitFor(() => expect(queries.at(-1)?.has("backlog")).toBe(false))
+    expect(await screen.findByText("Someday maybe")).toBeInTheDocument()
+    expect(screen.getByText("Fix login")).toBeInTheDocument()
+    expect(currentLocation().params.get("show_backlog")).toBe("true")
+
+    await user.click(toggle)
+
+    await waitFor(() => expect(queries.at(-1)?.get("backlog")).toBe("false"))
+    await waitFor(() => expect(screen.queryByText("Someday maybe")).toBeNull())
+    expect(currentLocation().params.has("show_backlog")).toBe(false)
+  })
+
+  it("arriving with show_backlog=true in the URL shows the backlog from the first request", async () => {
+    const queries = recordSearchParams("/api/tickets")
+    renderWithProviders(<TicketListPage />, { route: "/?show_backlog=true" })
+
+    await waitFor(() => expect(queries.length).toBeGreaterThan(0))
+    expect(queries[0]?.has("backlog")).toBe(false)
+    expect(screen.getByRole("switch", { name: /show backlog/i })).toBeChecked()
   })
 
   it("sorting by priority sends sort=priority", async () => {

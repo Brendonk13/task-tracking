@@ -1,3 +1,4 @@
+import copy
 import json
 
 import pytest
@@ -66,6 +67,8 @@ def test_assigned_linear_issues_become_tickets_with_identifier_priority_url_proj
     )
     assert con7["project"] == "Action Platform"
     assert con7["labels"] == ["backend", "bug"]
+    assert con7["linear_state_name"] == "Todo"
+    assert con7["linear_state_type"] == "unstarted"
 
     con8 = tickets["CON-8"]
     assert con8["title"] == "Document the SAML assertion signing keys"
@@ -80,15 +83,18 @@ def test_assigned_linear_issues_become_tickets_with_identifier_priority_url_proj
     assert [e for e in detail["timeline"] if e["kind"] == "field_change"] == []
 
 
-def test_linear_request_carries_the_raw_api_key_and_only_asks_for_todo_issues(
+def test_linear_request_carries_the_raw_api_key_and_asks_only_for_open_issues(
     client, cron_settings, fake_processes, linear_transport
 ):
     """The request we put on the wire is safe and narrow (§4 C1.4, §5).
 
     Linear personal keys travel raw, so a ``Bearer `` prefix would be rejected.
     The query must also narrow the work server-side: only issues assigned to the
-    configured email, and only those in Todo, whose state type Linear calls
-    ``unstarted``. Page 2 is served as well because page 1 says there is more; how many
+    configured email, matched ignoring case, and only those still open and accepted —
+    every state type but ``triage``, ``completed`` and ``canceled``, so the backlog is
+    read too and a move out of it can be noticed.
+    The filter is on the type, not the column name, so a renamed column still matches.
+    Page 2 is served as well because page 1 says there is more; how many
     requests that takes is C1.5's business, so only the first one is examined here.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
@@ -104,7 +110,8 @@ def test_linear_request_carries_the_raw_api_key_and_only_asks_for_todo_issues(
 
     body = linear_transport.bodies[0]
     query = body["query"]
-    assert 'state: { type: { eq: "unstarted" } }' in query, query
+    assert 'state: { type: { nin: ["triage", "completed", "canceled"] } }' in query, query
+    assert "assignee: { email: { eqIgnoreCase: $email } }" in query, query
 
     asked = query + json.dumps(body.get("variables") or {})
     assert cron_settings.LINEAR_ASSIGNEE_EMAIL in asked, asked
@@ -161,6 +168,94 @@ def test_second_run_imports_nothing_new_and_raises_no_new_alerts(
     assert client.get("/alerts").json() == alerts_after_first_run
 
 
+def test_backlog_issues_are_imported_with_their_state_too(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """The sweep takes every open column, the backlog included, and says which it was.
+
+    Page 2's only issue sits in Linear's backlog. It must still become a ticket —
+    otherwise a later move to Todo could never be noticed — and the ticket must carry
+    the column, since that is what keeps it out of the briefs and off the default list.
+    """
+    linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
+    issue = fixture_json("linear/assigned_page2.json")["data"]["issues"]["nodes"][0]
+    assert issue["state"]["type"] == "backlog", issue["state"]
+
+    run_cron(client)
+
+    tickets = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
+    ticket = tickets[issue["identifier"]]
+    assert ticket["linear_state_name"] == issue["state"]["name"]
+    assert ticket["linear_state_type"] == "backlog"
+
+
+def test_triage_and_other_peoples_issues_are_never_imported_even_if_linear_sends_them(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """The query's filters are checked again on what comes back.
+
+    The cron imports whatever the client returns, so a filter Linear ignored must not
+    fill the tracker with triage or with someone else's work. The page below holds one
+    issue of each kind beside one that is ours, and only ours becomes a ticket. Our own
+    address in another case is still ours: Linear keeps the case it was typed in.
+    """
+    payload = fixture_json("linear/assigned_two.json")
+    ours, other = payload["data"]["issues"]["nodes"]
+    other["assignee"] = {"email": "someone.else@avantos.ai"}
+    triaged = copy.deepcopy(ours)
+    triaged.update(
+        id="c0ffee00-0000-4a27-9f19-0a1b2c3d4e99",
+        identifier="CON-99",
+        state={"name": "Triage", "type": "triage"},
+    )
+    ours["assignee"] = {"email": cron_settings.LINEAR_ASSIGNEE_EMAIL.upper()}
+    payload["data"]["issues"]["nodes"].append(triaged)
+    linear_transport.serve_payloads(payload)
+
+    run_cron(client)
+
+    identifiers = [t["linear_identifier"] for t in client.get("/tickets").json()]
+    assert identifiers == [ours["identifier"]], identifiers
+
+
+def test_an_issue_that_moved_column_has_its_state_refreshed_and_nothing_else(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A known issue moving Backlog to Todo is noticed, without an edit on the timeline.
+
+    The first pass imports CON-9 from the backlog. The second pass sees the same issue
+    in Todo, with a new title as well. The column is Linear's fact and decides whether
+    the ticket is briefed, so it is refreshed; the title is text a human may have
+    reworded here, so it is not. Like the import itself, the refresh is not an edit
+    anybody made, so no ``field_change`` entry is written — and the other tickets,
+    which did not move, are not touched at all: their ``updated_at`` stays put.
+    """
+    page1 = fixture_json("linear/assigned_page1.json")
+    page2 = fixture_json("linear/assigned_page2.json")
+    linear_transport.serve_payloads(page1, page2)
+    run_cron(client)
+    before = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
+    assert before["CON-9"]["linear_state_type"] == "backlog", before["CON-9"]
+
+    moved = fixture_json("linear/assigned_page2.json")
+    node = moved["data"]["issues"]["nodes"][0]
+    node["state"] = {"name": "Todo", "type": "unstarted"}
+    node["title"] = "A title Linear changed"
+    linear_transport.serve_payloads(page1, moved)
+    run_cron(client)
+
+    after = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
+    assert after["CON-9"]["linear_state_name"] == "Todo"
+    assert after["CON-9"]["linear_state_type"] == "unstarted"
+    assert after["CON-9"]["title"] == before["CON-9"]["title"]
+    assert after["CON-9"]["updated_at"] > before["CON-9"]["updated_at"]
+    for identifier in ("CON-7", "CON-8"):
+        assert after[identifier] == before[identifier], identifier
+
+    detail = client.get(f"/tickets/{after['CON-9']['id']}").json()
+    assert [e for e in detail["timeline"] if e["kind"] == "field_change"] == []
+
+
 def test_hand_made_ticket_with_matching_identifier_is_adopted_not_duplicated(
     client, cron_settings, fake_processes, linear_transport
 ):
@@ -191,6 +286,7 @@ def test_hand_made_ticket_with_matching_identifier_is_adopted_not_duplicated(
     assert len(con7) == 1, con7
     assert con7[0]["id"] == hand_made_id
     assert con7[0]["linear_identifier"] == "CON-7"
+    assert con7[0]["linear_state_type"] == "unstarted"
 
 
 def test_each_new_ticket_raises_a_new_ticket_alert_linking_to_it(

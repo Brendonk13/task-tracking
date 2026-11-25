@@ -11,6 +11,13 @@ explanation of the same commit is the same explanation.
 The session runs in the working copy configured for that PR's repository, because the
 skill explains a change against the code around it, and the wrong checkout explains the
 wrong system.
+
+The same run also works through the commit ranges people asked to have explained (see
+``commit_ranges``): the same skill, the same fence, the same kind of session, pointed
+at ``git diff base..head`` instead of the whole PR. They ride on this cron rather than
+one of their own because they are the same job on the same clock — a person pressed a
+button and is waiting — and one allowance should cover every explanation session a
+minute can start.
 """
 
 from datetime import datetime, timedelta
@@ -22,7 +29,7 @@ from django.utils import timezone
 from tracker import models
 from tracker.integrations import github
 from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
-from tracker.services import sessions
+from tracker.services import commit_ranges, sessions
 
 EXPLAIN_MODEL = "opus"
 EXPLAIN_EFFORT = "medium"
@@ -186,6 +193,51 @@ def explain_prompt(pull_request: models.PullRequest, path: str) -> str:
     )
 
 
+def range_explanation_path(
+    explanation: models.CommitRangeExplanation, session: models.Session
+) -> str:
+    """Where one run is asked to write its explanation of a commit range.
+
+    Named like a whole-PR explanation — the date the skill insists on, the repository,
+    the PR — plus both ends of the range, short, so a person scanning the folder can
+    tell which slice a file explains; and the session last, for the same reason as
+    ``explanation_path``: the file read back is provably this run's.
+    """
+    pull_request = explanation.pull_request
+    repo = pull_request.repo.replace("/", "-")
+    name = (
+        f"{timezone.localdate().isoformat()}-explanation-{repo}-pr{pull_request.number}-"
+        f"{commit_ranges.short(explanation.base_sha)}-"
+        f"{commit_ranges.short(explanation.head_sha)}-{session.session_id}.html"
+    )
+    return str(explanations_dir() / name)
+
+
+def range_prompt(explanation: models.CommitRangeExplanation, path: str) -> str:
+    """Point the skill at one slice of a PR's history, and at the one file it may write.
+
+    The whole point of a range is that it is *not* the PR, so the prompt says so twice:
+    the diff to read is ``git diff base..head`` and nothing else, and ``gh pr diff`` —
+    the skill's usual source, which prints the whole PR — is named as the wrong one.
+    Both commits are on the PR's branch (the endpoint checked), so fetching the branch
+    is all it takes to have them in a checkout parked elsewhere.
+    """
+    pull_request = explanation.pull_request
+    base, head = explanation.base_sha, explanation.head_sha
+    return (
+        f"{EXPLAIN_SKILL} for the commits {base}..{head} of PR #{pull_request.number} "
+        f"in {pull_request.repo} (branch {pull_request.branch}).\n"
+        f"Explain ONLY the change between these two commits, not the whole PR. The "
+        f"checkout may be on another branch: run git fetch origin {pull_request.branch}, "
+        f"then read the change with git diff {base}..{head} and git log {base}..{head}, "
+        f"and the code around it with git show {head}:<path>. Do not use gh pr diff: it "
+        f"shows the whole PR. Never check the branch out.\n"
+        f"Write the single HTML file to exactly {path} and return "
+        f'{{"html_path": "{path}", "summary": "<one sentence>"}} as your structured '
+        f"output. Do not post anything."
+    )
+
+
 def explain_system_prompt(path: str) -> str:
     """The read-only rule, naming the one file this run may write."""
     return EXPLAIN_SYSTEM_PROMPT.format(path=path)
@@ -247,15 +299,69 @@ def defer(pull_requests: list[models.PullRequest], now: datetime) -> None:
     ).update(explain_diff_checked_at=now)
 
 
-def defer_due(run: models.CronRun) -> None:
-    """Defer every due PR, for a run whose explain step stood down before it began.
+def pending_ranges():
+    """The commit ranges waiting for a session, oldest request first.
 
-    A step skipped for want of config, or of a checkout, never reaches ``explain_diffs``
-    and so never marks anything checked; left due, the same PRs would start this same
-    empty run — and this same alert — every minute until the config is fixed.
+    Oldest first for the same reason as ``pull_requests_due``: when a run's allowance is
+    spent, what is left over is what was asked for most recently, so nobody's request
+    is starved by a stream of newer ones.
+    """
+    return models.CommitRangeExplanation.objects.filter(
+        status=models.CommitRangeExplanationStatus.PENDING
+    ).select_related("pull_request", "pull_request__ticket").order_by("created_at", "id")
+
+
+def work_due(now: datetime) -> bool:
+    """Whether an explain-diffs run would have anything to do right now.
+
+    Either a marked PR's interval has run out or a person has asked for a range. A
+    pending range does not wait for any interval — asking is the request — and it does
+    not need its PR to be marked at all.
+    """
+    return bool(pull_requests_due(now)) or pending_ranges().exists()
+
+
+def fail_range(explanation: models.CommitRangeExplanation, error: str) -> None:
+    """Close one range out as failed, with the reason a person will see on its button."""
+    explanation.status = models.CommitRangeExplanationStatus.FAILED
+    explanation.error = error
+    explanation.save(update_fields=["status", "error", "updated_at"])
+
+
+def defer_due(run: models.CronRun) -> None:
+    """Stand the due work down, for a run whose explain step stood down before it began.
+
+    Due PRs are deferred, so they wait out their interval. Pending ranges have no
+    interval to wait out, and one left pending would start this same empty run — and
+    this same alert — every minute until the config is fixed; so they are failed with a
+    pointer to the run's alert, and asking again once it is fixed is the retry.
     """
     now = timezone.now()
     defer(pull_requests_due(now), now)
+    for explanation in pending_ranges():
+        fail_range(
+            explanation,
+            f"The explain-diffs run could not start sessions; see the alerts of cron run "
+            f"{run.id}.",
+        )
+
+
+def abandon_running_ranges() -> list[models.CommitRangeExplanation]:
+    """Fail every range still marked ``running``, before this run starts any of its own.
+
+    Explain-diffs runs are single-flight, so at the start of one no other is working:
+    a range that still says ``running`` belonged to a run whose worker died or was
+    reaped, and nothing will ever finish it. Left alone it would show "Explaining…"
+    for ever and, being neither pending nor failed, could not even be retried.
+    """
+    abandoned = list(
+        models.CommitRangeExplanation.objects.filter(
+            status=models.CommitRangeExplanationStatus.RUNNING
+        )
+    )
+    for explanation in abandoned:
+        fail_range(explanation, "The run explaining this range stopped before it finished.")
+    return abandoned
 
 
 def no_checkout(run: models.CronRun, pull_request: models.PullRequest) -> models.Alert:
@@ -274,6 +380,30 @@ def no_checkout(run: models.CronRun, pull_request: models.PullRequest) -> models
             f"Could not explain PR #{pull_request.number}: REPO_DIRS has no checkout "
             f"for {pull_request.repo}."
         ),
+    )
+
+
+def no_range_checkout(
+    run: models.CronRun, explanation: models.CommitRangeExplanation
+) -> models.Alert:
+    """Record that a range was asked for in a repository with no working copy.
+
+    The range is failed with the same sentence, so the button that asked for it says
+    why instead of spinning; the alert is what reaches a person who was not looking.
+    """
+    pull_request = explanation.pull_request
+    message = (
+        f"Could not explain commits {commit_ranges.short(explanation.base_sha)}.."
+        f"{commit_ranges.short(explanation.head_sha)} of PR #{pull_request.number}: "
+        f"REPO_DIRS has no checkout for {pull_request.repo}."
+    )
+    fail_range(explanation, message)
+    return models.Alert.objects.create(
+        kind=models.AlertKind.CRON_ERROR,
+        cron_run=run,
+        ticket=pull_request.ticket,
+        pull_request=pull_request,
+        message=message,
     )
 
 
@@ -412,6 +542,55 @@ def record_explanation(
     return explanation
 
 
+def record_range_explanation(
+    explanation: models.CommitRangeExplanation,
+    session: models.Session,
+    result: ClaudeResult,
+    *,
+    asked_path: str,
+) -> models.CommitRangeExplanation:
+    """Write down what one finished range run produced, as ``record_explanation`` does.
+
+    A dead run is recorded as a failure in the one shared way — the session reads
+    ``failed`` and a ``cron_error`` carries it — and the range is failed with the same
+    reason, so its button offers a retry. A run that ended cleanly but left no file is
+    different from the whole-PR case: there, the next due check tries again by itself,
+    but a range has no next check, so it is failed too, without an alert (the session
+    finished; it just had nothing to show) so that a person can ask again.
+    """
+    pull_request = explanation.pull_request
+    if not result.ok:
+        reason = sessions.failure_reason(result)
+        sessions.record_failure(
+            session,
+            result,
+            ticket=pull_request.ticket,
+            pull_request=pull_request,
+            message=(
+                f"Explanation of commits {commit_ranges.short(explanation.base_sha)}.."
+                f"{commit_ranges.short(explanation.head_sha)} of PR "
+                f"#{pull_request.number} failed: {reason}"
+            ),
+        )
+        fail_range(explanation, reason)
+        return explanation
+    structured = result.structured if isinstance(result.structured, dict) else {}
+    html_path = written_html(structured, asked_path)
+    sessions.finish_session(
+        session,
+        last_message=result.result_text,
+        summary=str(structured.get("summary") or ""),
+    )
+    if html_path is None:
+        fail_range(explanation, "The run finished without writing an explanation.")
+        return explanation
+    explanation.status = models.CommitRangeExplanationStatus.DONE
+    explanation.html_path = html_path
+    explanation.error = ""
+    explanation.save(update_fields=["status", "html_path", "error", "updated_at"])
+    return explanation
+
+
 def start_session(
     run: models.CronRun, pull_request: models.PullRequest, directory: str
 ) -> models.Session:
@@ -431,8 +610,9 @@ def run_session(
 ) -> ClaudeResult:
     """Run one explanation session under the explain fence, writing only ``path``.
 
-    The tools, the deny list, the system prompt and the directories granted are kept
-    in one place, next to the constants they name, so the fence is read in one go.
+    Whole-PR and range explanations differ only in what the prompt points at; the
+    tools, the deny list, the system prompt and the directories granted are the same,
+    and are kept in one place so the two can never drift apart on what is allowed.
     """
     return runner.run(
         ClaudeRequest(
@@ -450,6 +630,39 @@ def run_session(
             max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
         )
     )
+
+
+def explain_ranges(run: models.CronRun, runner: ClaudeRunner) -> list[models.Session]:
+    """Explain the pending commit ranges, oldest request first, within the allowance.
+
+    A range needs no interval and no marked PR — asking for it was the request — only a
+    checkout of its repository. One without is failed and alerted rather than left
+    pending, where it would start an empty run every minute. The row is marked
+    ``running`` with its session before the process starts, so the UI can say
+    "Explaining…" and a run that dies mid-way leaves a row ``abandon_running_ranges``
+    can find. A range that does not fit the allowance stays pending for the next minute.
+    """
+    started = []
+    for explanation in pending_ranges():
+        if sessions.remaining_session_budget(run) <= 0:
+            break
+        pull_request = explanation.pull_request
+        directory = settings.REPO_DIRS.get(pull_request.repo)
+        if not directory:
+            no_range_checkout(run, explanation)
+            continue
+        session = start_session(run, pull_request, directory)
+        explanation.status = models.CommitRangeExplanationStatus.RUNNING
+        explanation.session = session
+        explanation.error = ""
+        explanation.save(update_fields=["status", "session", "error", "updated_at"])
+        path = range_explanation_path(explanation, session)
+        result = run_session(
+            runner, session, prompt=range_prompt(explanation, path), path=path
+        )
+        record_range_explanation(explanation, session, result, asked_path=path)
+        started.append(session)
+    return started
 
 
 def explain_diffs(run: models.CronRun) -> list[models.Session]:
@@ -470,10 +683,15 @@ def explain_diffs(run: models.CronRun) -> list[models.Session]:
     Only as many sessions are started as the run's allowance permits. A PR that does
     not fit is not asked about at all, so it stays due and the next minute's run takes
     it first. The work is deferred, never dropped.
+
+    The commit ranges people asked for go first (``explain_ranges``), from the same
+    allowance: a range is a button somebody just pressed and is watching, where a
+    marked PR is a standing request that the next minute serves as well as this one.
     """
     runner = ClaudeRunner(settings.CLAUDE_BIN)
     client = github.GhClient()
-    started = []
+    abandon_running_ranges()
+    started = explain_ranges(run, runner)
     now = timezone.now()
     for pull_request in pull_requests_due(now):
         if sessions.remaining_session_budget(run) <= 0:

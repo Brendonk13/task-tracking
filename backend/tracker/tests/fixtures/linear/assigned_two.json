@@ -11,8 +11,11 @@
           "url": "https://linear.app/avantos/issue/CON-7/external-handoff-dispatch-drops-the-task-id",
           "branchName": "brendonkeirle/con-7-external-handoff-dispatch-drops-the-task-id",
           "state": {
-            "name": "In Progress",
-            "type": "started"
+            "name": "Todo",
+            "type": "unstarted"
+          },
+          "assignee": {
+            "email": "brendon.keirle@avantos.ai"
           },
           "project": {
             "name": "Action Platform"
@@ -39,6 +42,9 @@
           "state": {
             "name": "Todo",
             "type": "unstarted"
+          },
+          "assignee": {
+            "email": "brendon.keirle@avantos.ai"
           },
           "project": null,
           "labels": {

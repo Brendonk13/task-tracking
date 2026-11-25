@@ -1,10 +1,12 @@
 """Turning a Linear issue into a ticket, whoever asked for it.
 
-Two callers bring issues here: the cron, which sweeps the Todo column every pass, and a
+Two callers bring issues here: the cron, which sweeps every open issue every pass, and a
 person who pastes a list of Linear URLs into ``POST /tickets/import``. Both mean the same
 thing by "import", so the rules live once: an issue we already track is left alone, an
 issue a human raised by hand is adopted, and anything else is born as a new ticket.
 """
+
+from django.utils import timezone
 
 from tracker import models
 from tracker.integrations import linear
@@ -46,14 +48,18 @@ class Importer:
     The snapshot is taken once, so a sweep over fifty issues reads the ticket table
     once rather than fifty times. Each import updates it, so the same issue offered
     twice is imported once and reported as existing the second time.
+
+    The snapshot keeps each known ticket's Linear state beside its id, so telling an
+    issue that moved column from one that did not costs no query of its own.
     """
 
     def __init__(self):
-        self._known = dict(
-            models.Ticket.objects.filter(linear_id__isnull=False).values_list(
-                "linear_id", "id"
-            )
-        )
+        self._known: dict[str, tuple[int, str, str]] = {
+            linear_id: (ticket_id, state_name, state_type)
+            for linear_id, ticket_id, state_name, state_type in models.Ticket.objects.filter(
+                linear_id__isnull=False
+            ).values_list("linear_id", "id", "linear_state_name", "linear_state_type")
+        }
         self._unlinked: dict[str, models.Ticket] = {}
         for ticket in models.Ticket.objects.filter(linear_id__isnull=True):
             identifier = ticket.linear_identifier or linear_identifiers.identifier_in_url(
@@ -74,19 +80,41 @@ class Importer:
         identifier they pasted in as a Linear URL — is adopted instead of duplicated:
         it gains the issue's ``linear_id`` and ``linear_identifier``, and keeps
         everything the human wrote, which they may have worded that way on purpose.
-        An issue that already has a ticket is left untouched — not re-saved with
-        identical values, which would move ``updated_at`` and make every pass look
-        like a change.
+        An issue that already has a ticket is left alone, with one exception: the
+        column it sits in on Linear. That is Linear's fact rather than anything a human
+        wrote here, and it is what decides whether the cron briefs the ticket, so an
+        issue moved from Backlog to Todo has to be noticed on the next pass. It is
+        written only when it differs from what we hold — re-saving identical values
+        would move ``updated_at`` and make every pass look like a change — and, like the
+        import itself, without a timeline entry: the history of the column is Linear's.
         """
         if issue.id in self._known:
-            return EXISTS, self._known[issue.id]
+            ticket_id, state_name, state_type = self._known[issue.id]
+            if (state_name, state_type) != (issue.state_name, issue.state_type):
+                models.Ticket.objects.filter(id=ticket_id).update(
+                    linear_state_name=issue.state_name,
+                    linear_state_type=issue.state_type,
+                    # ``update`` skips ``auto_now``; the column moving is a real change.
+                    updated_at=timezone.now(),
+                )
+                self._remember(issue, ticket_id)
+            return EXISTS, ticket_id
 
         adopted = self._unlinked.pop(issue.identifier.upper(), None)
         if adopted is not None:
             adopted.linear_id = issue.id
             adopted.linear_identifier = issue.identifier
-            adopted.save(update_fields=["linear_id", "linear_identifier"])
-            self._known[issue.id] = adopted.id
+            adopted.linear_state_name = issue.state_name
+            adopted.linear_state_type = issue.state_type
+            adopted.save(
+                update_fields=[
+                    "linear_id",
+                    "linear_identifier",
+                    "linear_state_name",
+                    "linear_state_type",
+                ]
+            )
+            self._remember(issue, adopted.id)
             return ADOPTED, adopted.id
 
         ticket = models.Ticket.objects.create(
@@ -96,19 +124,24 @@ class Importer:
             linear_url=issue.url,
             linear_id=issue.id,
             linear_identifier=issue.identifier,
+            linear_state_name=issue.state_name,
+            linear_state_type=issue.state_type,
         )
         tags.set_tags(ticket, issue.project, issue.labels)
         announce_new_ticket(ticket)
-        self._known[issue.id] = ticket.id
+        self._remember(issue, ticket.id)
         return IMPORTED, ticket.id
+
+    def _remember(self, issue: linear.LinearIssue, ticket_id: int) -> None:
+        self._known[issue.id] = (ticket_id, issue.state_name, issue.state_type)
 
 
 def import_urls(client: linear.LinearClient, urls: list[str]) -> list[dict]:
     """Import the issues a person pasted as Linear URLs, one result per distinct URL.
 
     Each URL is answered on its own, so one typo does not cost the rest of the list.
-    The Todo rule the cron keeps does not apply: a person who names an issue wants it,
-    whatever state it is in. A URL pasted twice is one request, so it is answered once.
+    The cron's rule — open issues assigned to one person — does not apply: a person who
+    names an issue wants it, whatever state it is in and whoever it is assigned to. A URL pasted twice is one request, so it is answered once.
     A Linear outage is not any one URL's fault, so ``LinearError`` is left to the
     caller rather than written against whichever URL happened to be asked first.
     """

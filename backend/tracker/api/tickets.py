@@ -100,8 +100,8 @@ def create_ticket(request, payload: schemas.TicketCreate):
 def import_tickets(request, payload: schemas.TicketImportIn):
     """Import the Linear issues these URLs point at, whatever state they are in.
 
-    The cron only sweeps Todo, so this is how an issue in any other column — or one
-    assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
+    The cron only sweeps open issues assigned to one person, so this is how a finished
+    issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
     order given: ``imported``, ``adopted`` (a hand-raised ticket gained its Linear
     link), ``exists``, ``invalid_url`` or ``not_found``. A URL given twice is answered
     once. When Linear itself cannot be reached no URL is to blame, so the whole call
@@ -175,8 +175,22 @@ def list_tickets(
     needs_human_eyes: bool | None = None,
     status: List[str] = Query([]),
     parent: int | None = None,
+    backlog: bool | None = None,
 ):
+    """List tickets, filtered by any of the query parameters given.
+
+    ``backlog`` is about the column the ticket's Linear issue sits in: ``false`` hides
+    the tickets whose issue is in Linear's backlog, ``true`` shows only those, and
+    leaving it out shows everything. The cron imports the backlog so a move to Todo is
+    noticed, but a backlog ticket is not work anybody should pick up yet, so the list
+    page asks for ``false`` by default. A ticket that never came from Linear has no
+    column, so it is never backlog.
+    """
     queryset = _tickets()
+    if backlog is True:
+        queryset = queryset.filter(linear_state_type=linear.BACKLOG_STATE_TYPE)
+    elif backlog is False:
+        queryset = queryset.exclude(linear_state_type=linear.BACKLOG_STATE_TYPE)
     if needs_human_eyes is not None:
         queryset = queryset.filter(needs_human_eyes=needs_human_eyes)
     if parent is not None:

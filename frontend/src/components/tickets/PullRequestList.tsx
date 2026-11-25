@@ -8,6 +8,7 @@ import {
 import type { TicketDetail } from "@/api/hooks/tickets"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { PullRequestCommits } from "@/components/tickets/PullRequestCommits"
 import { formatRelativeTime } from "@/lib/time"
 
 type TicketPullRequest = TicketDetail["pull_requests"][number]
@@ -162,6 +163,7 @@ function PullRequestRow({
           pullRequest={listed}
         />
       )}
+      <PullRequestCommits pullRequestId={pullRequest.id} />
     </li>
   )
 }

@@ -33,6 +33,10 @@ export function TicketListPage() {
 
   const statuses = searchParams.getAll("status")
   const needsHumanEyes = searchParams.get("needs_human_eyes") === "true"
+  // The cron imports Linear's backlog so a move to Todo gets noticed, but nobody should
+  // pick a backlog ticket up yet, so the list leaves them out unless asked. The URL keeps
+  // the opt-in rather than the filter, so a bare link shows the default view.
+  const showBacklog = searchParams.get("show_backlog") === "true"
   const sortParam = searchParams.get("sort")
   const sort: SortField = isSortField(sortParam) ? sortParam : "created_at"
 
@@ -53,11 +57,17 @@ export function TicketListPage() {
       if (checked) params.set("needs_human_eyes", "true")
       else params.delete("needs_human_eyes")
     })
+  const setShowBacklog = (checked: boolean) =>
+    updateParams((params) => {
+      if (checked) params.set("show_backlog", "true")
+      else params.delete("show_backlog")
+    })
   const setSort = (next: SortField) => updateParams((params) => params.set("sort", next))
 
   const query: TicketListQuery = { sort, order: "desc" }
   if (statuses.length > 0) query.status = statuses
   if (needsHumanEyes) query.needs_human_eyes = true
+  if (!showBacklog) query.backlog = false
 
   const { data: tickets, isPending, isError } = useTickets(query)
 
@@ -76,6 +86,14 @@ export function TicketListPage() {
               onCheckedChange={setNeedsHumanEyes}
             />
             <Label htmlFor="needs-human-eyes-filter">Needs human eyes</Label>
+          </div>
+          <div className="flex items-center gap-2">
+            <Switch
+              id="show-backlog-filter"
+              checked={showBacklog}
+              onCheckedChange={setShowBacklog}
+            />
+            <Label htmlFor="show-backlog-filter">Show backlog</Label>
           </div>
           <select
             aria-label="Sort by"

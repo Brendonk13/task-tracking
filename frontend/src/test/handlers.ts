@@ -22,6 +22,9 @@ type CronRun = components["schemas"]["CronRun"]
 type CronsSummary = components["schemas"]["CronsSummary"]
 type PullRequestItem = components["schemas"]["PullRequestItem"]
 type ExplainDiffIn = components["schemas"]["ExplainDiffIn"]
+type PullRequestCommitItem = components["schemas"]["PullRequestCommitItem"]
+type CommitRangeExplanation = components["schemas"]["CommitRangeExplanation"]
+type CommitRangeExplanationIn = components["schemas"]["CommitRangeExplanationIn"]
 
 /** The ten built-in statuses, in the canonical order `GET /api/statuses` returns them. */
 export const BUILT_IN_STATUSES: StatusItem[] = [
@@ -52,6 +55,8 @@ export function makeTicket(overrides: Partial<TicketListItem> = {}): TicketListI
     labels: [],
     linear_url: null,
     linear_identifier: null,
+    linear_state_name: "",
+    linear_state_type: "",
     parent_id: null,
     created_at: "2026-09-12T10:00:00Z",
     updated_at: "2026-09-12T10:00:00Z",
@@ -513,6 +518,130 @@ export function statefulPullRequests(initial: PullRequestItem[]) {
   }
 }
 
+/** A distinct, full-length hex commit id for the `index`-th commit of a test branch. */
+export function commitSha(index: number): string {
+  return (index + 1).toString(16).padStart(4, "0") + "a".repeat(36)
+}
+
+/** The fork point every test branch in `statefulCommits` grew from. */
+export const PR_BASE_SHA = "c0ffee" + "0".repeat(34)
+
+/**
+ * Builds a `CommitRangeExplanation` for `base..head`; defaults to a pending row nobody has
+ * started yet. `id` is required so a test always says which row it means.
+ */
+export function makeCommitRangeExplanation(
+  overrides: Partial<CommitRangeExplanation> & { id: number; base_sha: string; head_sha: string },
+): CommitRangeExplanation {
+  return {
+    status: "pending",
+    error: "",
+    session: null,
+    created_at: "2026-09-21T12:00:00Z",
+    updated_at: "2026-09-21T12:00:00Z",
+    ...overrides,
+  }
+}
+
+/**
+ * Stateful handlers for one PR's commits and its range explanations, the way the backend
+ * answers them: `GET .../commits` pages `count` commits newest first (each measured from the one
+ * before it, the oldest from `PR_BASE_SHA`); `GET .../commit-explanations` lists the rows; and
+ * `POST .../commit-explanations` answers 201 with a new pending row, 200 with the row that
+ * already covers the range (putting a failed one back to pending), or — when `refuse` returns a
+ * message for the range — a 400 carrying it as `detail`, the way the real endpoint says why.
+ *
+ * `update(id, patch)` plays the cron: it moves a row on so the next poll sees it.
+ */
+export function statefulCommits(
+  pullRequestId: number,
+  {
+    count,
+    explanations = [],
+    refuse = () => undefined,
+  }: {
+    count: number
+    explanations?: CommitRangeExplanation[]
+    refuse?: (range: CommitRangeExplanationIn) => string | undefined
+  },
+) {
+  const oldestFirst: PullRequestCommitItem[] = Array.from({ length: count }, (_, index) => {
+    const sha = commitSha(index)
+    const base = index === 0 ? PR_BASE_SHA : commitSha(index - 1)
+    return {
+      sha,
+      short_sha: sha.slice(0, 7),
+      headline: `Commit number ${index}`,
+      committed_at: new Date(Date.now() - (count - index) * 60 * 60 * 1000).toISOString(),
+      author: "Brendonk13",
+      base_sha: base,
+      compare_url: `https://github.com/mosaic-avantos/avantos/compare/${base}...${sha}`,
+      explanation: null,
+    }
+  })
+  const newestFirst = [...oldestFirst].reverse()
+  let rows = explanations
+  let nextId = Math.max(0, ...rows.map((row) => row.id)) + 1
+  const requests: CommitRangeExplanationIn[] = []
+  const pageRequests: { offset: number; limit: number }[] = []
+  const prefix = `/api/pull-requests/${pullRequestId}`
+
+  const handlers = [
+    http.get(`${prefix}/commits`, ({ request }) => {
+      const url = new URL(request.url)
+      const offset = Number(url.searchParams.get("offset") ?? 0)
+      const limit = Number(url.searchParams.get("limit") ?? 20)
+      pageRequests.push({ offset, limit })
+      const items = newestFirst.slice(offset, offset + limit).map((commit) => ({
+        ...commit,
+        explanation:
+          rows.find((row) => row.base_sha === commit.base_sha && row.head_sha === commit.sha) ??
+          null,
+      }))
+      const following = offset + items.length
+      return HttpResponse.json({
+        items,
+        total: newestFirst.length,
+        offset,
+        next_offset: following < newestFirst.length ? following : null,
+        base_sha: PR_BASE_SHA,
+      })
+    }),
+    http.get(`${prefix}/commit-explanations`, () => HttpResponse.json(rows)),
+    http.post(`${prefix}/commit-explanations`, async ({ request }) => {
+      const body = (await request.json()) as CommitRangeExplanationIn
+      requests.push(body)
+      const refused = refuse(body)
+      if (refused !== undefined) return HttpResponse.json({ detail: refused }, { status: 400 })
+      const existing = rows.find(
+        (row) => row.base_sha === body.base_sha && row.head_sha === body.head_sha,
+      )
+      if (existing !== undefined) {
+        const answered =
+          existing.status === "failed" ? { ...existing, status: "pending" as const, error: "" } : existing
+        rows = rows.map((row) => (row.id === existing.id ? answered : row))
+        return HttpResponse.json(answered)
+      }
+      const created = makeCommitRangeExplanation({ id: nextId++, ...body })
+      rows = [...rows, created]
+      return HttpResponse.json(created, { status: 201 })
+    }),
+  ]
+
+  return {
+    handlers,
+    /** Every POST body seen, in order. */
+    requests,
+    /** Every page asked for, in order. */
+    pageRequests,
+    /** The explanation rows the "server" holds now. */
+    current: () => rows,
+    update(id: number, patch: Partial<CommitRangeExplanation>) {
+      rows = rows.map((row) => (row.id === id ? { ...row, ...patch } : row))
+    },
+  }
+}
+
 /**
  * MSW handler for `GET /api/crons/summary`. Pass a fixed summary, or a function returning the
  * summary as the test's own state currently has it — the page polls this endpoint while a run
@@ -546,15 +675,20 @@ export function ticketsHandler(rows: TicketListItem[] | ((url: URL) => TicketLis
 /**
  * Resolver for `ticketsHandler` that mimics the backend's list filters:
  * repeated `status=` params are OR-ed (none → no status filter), and
- * `needs_human_eyes=true|false` keeps only matching rows. Sorting is not mimicked.
+ * `needs_human_eyes=true|false` keeps only matching rows, and `backlog=true|false` keeps
+ * only rows whose `linear_state_type` is (or is not) `backlog`. Sorting is not mimicked.
  */
 export function filterTickets(rows: TicketListItem[]) {
   return (url: URL) => {
     const statuses = url.searchParams.getAll("status")
     const flag = url.searchParams.get("needs_human_eyes")
+    const backlog = url.searchParams.get("backlog")
     return rows.filter((t) => {
       if (statuses.length > 0 && (t.status === null || !statuses.includes(t.status))) return false
       if (flag !== null && t.needs_human_eyes !== (flag === "true")) return false
+      if (backlog !== null && (t.linear_state_type === "backlog") !== (backlog === "true")) {
+        return false
+      }
       return true
     })
   }

@@ -142,7 +142,6 @@ REPO_DIR_STEPS = [
     step for step, names in STEP_SETTINGS.items() if REPO_DIRS_SETTING in names
 ]
 
-
 def missing_settings(step: str) -> list[str]:
     """The names of the settings ``step`` needs that are blank."""
     return [name for name in STEP_SETTINGS[step] if not getattr(settings, name, None)]
@@ -217,18 +216,25 @@ def fail_step(run: models.CronRun, step: str, error: Exception) -> models.Alert:
 
 
 def check_new_tickets(run: models.CronRun) -> list[models.Ticket]:
-    """Import the Linear issues assigned to us and sitting in Todo as tickets.
+    """Import every open Linear issue assigned to us as a ticket.
 
-    Only Todo is swept: an issue already started was picked up somewhere else, and one
-    in the backlog is not ours to act on yet. An issue in any other state can still be
-    brought in by hand through ``POST /tickets/import``.
+    Open means backlog, Todo and started alike — anything but triage, done or cancelled
+    (``linear.IGNORED_STATE_TYPES``). Triage is an inbox nobody has accepted yet, so it
+    is not our work until a person moves it on. The rest is taken because the tracker is meant to hold all of one person's live work, not
+    just the next column of it. What is *done* with a ticket still depends on its
+    column: only Todo is briefed (``briefs.tickets_needing_brief``), and the list page
+    hides the backlog unless asked. Both read the state the import stores on the
+    ticket, which is why an issue already tracked has that state refreshed here on
+    every pass — a ticket moved from Backlog to Todo has to be briefed without anybody
+    re-importing it. An issue in triage, finished, or assigned to someone else can still
+    be brought in by hand through ``POST /tickets/import``.
 
-    The cron runs every fifteen minutes over the same Todo column, so the rules for an
-    issue already tracked, or raised by hand first, matter on every pass; they live in
+    The cron runs every fifteen minutes over the same issues, so the rules for an issue
+    already tracked, or raised by hand first, matter on every pass; they live in
     ``linear_import.Importer`` because the manual import keeps them too.
     """
     client = linear.LinearClient(settings.LINEAR_API_KEY)
-    issues = client.assigned_todo_issues(settings.LINEAR_ASSIGNEE_EMAIL)
+    issues = client.assigned_open_issues(settings.LINEAR_ASSIGNEE_EMAIL)
 
     importer = linear_import.Importer()
     imported = []

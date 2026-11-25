@@ -10,7 +10,8 @@
           "priority": 1,
           "url": "https://linear.app/avantos/issue/CON-7/external-handoff-dispatch-drops-the-task-id",
           "branchName": "brendonkeirle/con-7-external-handoff-dispatch-drops-the-task-id",
-          "state": { "name": "In Progress", "type": "started" },
+          "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Action Platform" },
           "labels": { "nodes": [{ "name": "bug" }, { "name": "backend" }] }
         },
@@ -23,11 +24,15 @@
           "url": "https://linear.app/avantos/issue/CON-8/document-the-saml-assertion-signing-keys",
           "branchName": "brendonkeirle/con-8-document-the-saml-assertion-signing-keys",
           "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": null,
           "labels": { "nodes": [] }
         }
       ],
-      "pageInfo": { "hasNextPage": true, "endCursor": "eyJpZCI6IkNPTi04In0=" }
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "eyJpZCI6IkNPTi04In0="
+      }
     }
   }
 }

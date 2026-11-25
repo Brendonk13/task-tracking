@@ -11,11 +11,15 @@
           "url": "https://linear.app/avantos/issue/CON-9/flaky-auto-save-validation-test",
           "branchName": "brendonkeirle/con-9-flaky-auto-save-validation-test",
           "state": { "name": "Backlog", "type": "backlog" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Forms" },
           "labels": { "nodes": [{ "name": "infra" }] }
         }
       ],
-      "pageInfo": { "hasNextPage": false, "endCursor": "eyJpZCI6IkNPTi05In0=" }
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "eyJpZCI6IkNPTi05In0="
+      }
     }
   }
 }

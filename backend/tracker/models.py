@@ -97,6 +97,12 @@ class Ticket(models.Model):
     # someone created here, and unique so one issue cannot be imported twice.
     linear_id = models.CharField(max_length=64, null=True, blank=True, unique=True)
     linear_identifier = models.CharField(max_length=50, null=True, blank=True, unique=True)
+    # The column the issue sits in on Linear's board, as Linear last told us: the name a
+    # person reads ("Todo") and the state type the cron decides by ("unstarted"), which
+    # survives a team renaming its columns. A copy, not ours to edit — the import writes
+    # it and every pass refreshes it — and blank for a ticket that never came from Linear.
+    linear_state_name = models.CharField(max_length=100, blank=True, default="")
+    linear_state_type = models.CharField(max_length=50, blank=True, default="")
     status = models.ForeignKey(
         Status, null=True, blank=True, on_delete=models.PROTECT, related_name="tickets"
     )
@@ -432,6 +438,75 @@ class DiffExplanation(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class CommitRangeExplanationStatus(models.TextChoices):
+    """Where one asked-for explanation of a commit range has got to.
+
+    ``pending`` is a request nobody has picked up; the explain-diffs cron takes those.
+    ``running`` has a session working on it. ``done`` has a file to read. ``failed`` is
+    a run that died or never could start, and is what a retry resets to ``pending``.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class CommitRangeExplanation(models.Model):
+    """An explanation of the change between two commits of a PR, asked for by a person.
+
+    Where a ``DiffExplanation`` is the whole PR, kept current by the cron, this is one
+    fixed slice of its history — "what did this commit do", or "what changed between
+    these two" — which never goes stale, because the commits it names never change.
+    That is what makes it worth computing once and never again: the unique constraint
+    below is the guarantee, so two clicks, two tabs or a click racing a retry all land
+    on the one row rather than paying for the same session twice.
+
+    The row is created ``pending`` by the API and picked up by the explain-diffs cron,
+    because a session takes minutes and a request cannot wait for it. As with every
+    session-written artefact the explanation itself is a file under ``CRON_WORK_DIR``,
+    and the row is the pointer to it.
+    """
+
+    pull_request = models.ForeignKey(
+        PullRequest, on_delete=models.CASCADE, related_name="commit_explanations"
+    )
+    # Full commit ids, normalised from the PR's own commit list, so a short sha and a
+    # long one for the same commit can never make two rows.
+    base_sha = models.CharField(max_length=64)
+    head_sha = models.CharField(max_length=64)
+    status = models.CharField(
+        max_length=20,
+        choices=CommitRangeExplanationStatus.choices,
+        default=CommitRangeExplanationStatus.PENDING,
+    )
+    # Null until a run has written the file.
+    html_path = models.TextField(null=True, blank=True)
+    # The run that produced it (or died trying), so a reader can resume the transcript;
+    # null until one has started, and once that session row is gone.
+    session = models.ForeignKey(
+        Session,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="commit_explanations",
+    )
+    # Why the last attempt failed, in words a person can act on; empty otherwise.
+    error = models.TextField(default="", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        # Oldest first: the cron works through requests in the order they were made.
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["pull_request", "base_sha", "head_sha"],
+                name="one_explanation_per_commit_range",
+            )
+        ]
 
 
 class PRCommentKind(models.TextChoices):

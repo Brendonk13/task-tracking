@@ -111,6 +111,64 @@ class PullRequestSummary:
         )
 
 
+PR_COMMIT_FIELDS = ("commits", "baseRefOid", "headRefOid")
+"""What ``pr_commits`` asks ``gh pr view`` for.
+
+``commits`` is the branch's own history, oldest first. ``baseRefOid`` is *not* the
+commit the branch grew from: it is the tip of the base branch as GitHub last saw it,
+which is ahead of the fork point as soon as anything else merges to main. It is asked
+for only as one side of the compare that finds the real fork point (see
+``pr_commits``), with ``headRefOid`` as the other.
+"""
+
+
+@dataclass(frozen=True)
+class PullRequestCommit:
+    """One commit on a pull request's branch, flattened out of ``gh``'s JSON."""
+
+    sha: str
+    headline: str
+    committed_at: datetime | None
+    author: str
+
+    @classmethod
+    def from_json(cls, item: dict) -> "PullRequestCommit":
+        # A commit can have several authors (co-authored-by trailers GitHub resolved);
+        # the first is the one who made it, and a login is preferred to a display name
+        # because it is what every other author column in this app holds.
+        authors = [a for a in item.get("authors") or [] if isinstance(a, dict)]
+        first = authors[0] if authors else {}
+        return cls(
+            sha=item.get("oid") or "",
+            headline=item.get("messageHeadline") or "",
+            committed_at=_parsed_time(item.get("committedDate")),
+            author=first.get("login") or first.get("name") or "",
+        )
+
+
+@dataclass(frozen=True)
+class PullRequestCommits:
+    """A PR's commits, oldest first, and the commit the oldest of them grew from."""
+
+    base_sha: str
+    commits: tuple[PullRequestCommit, ...]
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """What GitHub's compare endpoint says about ``base...head``.
+
+    ``status`` is GitHub's own word: ``ahead`` when base is a strict ancestor of head,
+    ``behind`` the other way round, ``identical`` for the same commit, ``diverged`` when
+    neither contains the other. ``merge_base_sha`` is the newest commit both share.
+    """
+
+    status: str
+    ahead_by: int
+    behind_by: int
+    merge_base_sha: str
+
+
 REVIEW_COMMENT = "review_comment"
 ISSUE_COMMENT = "issue_comment"
 REVIEW = "review"
@@ -220,6 +278,71 @@ class GhClient:
         if not isinstance(answer, dict):
             raise GitHubError(f"gh did not describe pull request {number} in {repo}")
         return PullRequestSummary.from_json(answer)
+
+    def pr_commits(self, repo: str, number: int) -> PullRequestCommits:
+        """Every commit on one pull request, oldest first, and the commit before them.
+
+        The commit before the oldest one is what an explanation of "the first commit"
+        diffs against, and ``gh pr view`` has no field that names it: ``commits`` carries
+        no parents, and ``baseRefOid`` is the base branch's tip, which stops being an
+        ancestor of the branch the moment someone else merges to main — a compare from
+        it would then read ``diverged`` and refuse every range that starts at the base.
+        What does name it is the merge base of that tip and the PR's head, which the
+        compare endpoint reports for free: the newest commit main and the branch share,
+        which is the commit the branch grew from (or the last main it merged in).
+
+        That is two ``gh`` calls, both reads. The compare is trimmed with ``--jq`` in
+        ``compare``, because GitHub otherwise answers with every file of the whole PR.
+        """
+        answer = self._query(
+            "pr",
+            "view",
+            str(number),
+            "--repo",
+            repo,
+            "--json",
+            ",".join(PR_COMMIT_FIELDS),
+        )
+        if not isinstance(answer, dict):
+            raise GitHubError(f"gh did not describe pull request {number} in {repo}")
+        base_ref = answer.get("baseRefOid") or ""
+        head = answer.get("headRefOid") or ""
+        if not base_ref or not head:
+            raise GitHubError(f"gh did not say where pull request {number} in {repo} starts")
+        commits = tuple(
+            PullRequestCommit.from_json(item)
+            for item in answer.get("commits") or []
+            if isinstance(item, dict) and item.get("oid")
+        )
+        merge_base = self.compare(repo, base_ref, head).merge_base_sha
+        if not merge_base:
+            raise GitHubError(f"GitHub did not say where pull request {number} forked")
+        return PullRequestCommits(base_sha=merge_base, commits=commits)
+
+    def compare(self, repo: str, base: str, head: str) -> Comparison:
+        """How ``head`` relates to ``base`` in ``repo``, in GitHub's own words.
+
+        A plain GET on ``repos/{repo}/compare/{base}...{head}``: no method flag and no
+        field flag, so ``gh api`` cannot turn it into a write. The answer is cut down to
+        the four things asked for with ``--jq``, because the full compare carries every
+        commit and every patched file between the two, which for a large PR is megabytes
+        read only to be thrown away.
+        """
+        answer = self._query(
+            "api",
+            f"repos/{repo}/compare/{base}...{head}",
+            "--jq",
+            "{status: .status, ahead_by: .ahead_by, behind_by: .behind_by, "
+            "merge_base_sha: .merge_base_commit.sha}",
+        )
+        if not isinstance(answer, dict) or not answer.get("status"):
+            raise GitHubError(f"GitHub could not compare {base} with {head} in {repo}")
+        return Comparison(
+            status=str(answer["status"]),
+            ahead_by=int(answer.get("ahead_by") or 0),
+            behind_by=int(answer.get("behind_by") or 0),
+            merge_base_sha=answer.get("merge_base_sha") or "",
+        )
 
     def comments(self, repo: str, number: int) -> list[PRCommentPayload]:
         """Everything said on one pull request, from all three of GitHub's feeds.

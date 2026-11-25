@@ -1,8 +1,10 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from tracker import models
 from tracker.tests import fakes
 from tracker.tests.conftest import run_cron
 
@@ -612,3 +614,113 @@ def test_brief_endpoint_is_404_without_a_brief_or_when_the_file_is_gone(
 
     gone = client.get(f"/tickets/{con7['id']}/brief")
     assert gone.status_code == 404, gone.content
+
+
+def briefed_identifiers(fake_processes) -> list[str]:
+    """The identifiers the ``claude`` calls were asked to brief, read from each prompt."""
+    return [
+        (call.arg_after("-p") or " ").split()[1]
+        for call in fake_processes.calls_to("claude")
+    ]
+
+
+def test_only_tickets_in_todo_are_briefed(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """The sweep imports every open column, but only Todo is worth a paid brief.
+
+    Page 1 is two Todo issues and page 2 one backlog issue, and all three become
+    tickets. A brief is written for whoever is about to pick the ticket up, and nobody
+    is about to pick up the backlog, so exactly the two Todo tickets get a ``claude``.
+    The expected set is read from the fixtures' state types, not spelled out.
+    """
+    linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
+    fake_processes.on("claude", stdout=fakes.claude_result())
+    nodes = [
+        node
+        for name in ("linear/assigned_page1.json", "linear/assigned_page2.json")
+        for node in fakes.fixture_json(name)["data"]["issues"]["nodes"]
+    ]
+    todo = {n["identifier"] for n in nodes if n["state"]["type"] == "unstarted"}
+    assert todo and len(todo) < len(nodes), nodes
+
+    run_cron(client)
+
+    assert len(client.get("/tickets").json()) == len(nodes)
+    assert sorted(briefed_identifiers(fake_processes)) == sorted(todo)
+
+
+def test_a_ticket_that_already_has_a_brief_is_never_briefed_again(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A stored brief is enough, however it got there and whether or not a session did.
+
+    The first pass runs with no ``CLAUDE_BIN``, so the tickets are imported and nobody
+    is briefed. CON-7 is then given a brief row with no session behind it — the shape
+    an adopted brief has — and the second pass must brief CON-8 alone: "has no brief
+    session" was never the whole rule, "has no brief" is part of it.
+    """
+    linear_transport.serve("linear/assigned_page1.json")
+    fake_processes.on("claude", stdout=fakes.claude_result())
+    cron_settings.CLAUDE_BIN = ""
+    run_cron(client)
+    assert fake_processes.calls_to("claude") == []
+
+    con7 = models.Ticket.objects.get(linear_identifier="CON-7")
+    models.TicketBrief.objects.create(
+        ticket=con7, md_path="/elsewhere/CON-7.md", html_path="/elsewhere/CON-7.html"
+    )
+    cron_settings.CLAUDE_BIN = "claude"
+    run_cron(client)
+
+    assert briefed_identifiers(fake_processes) == ["CON-8"]
+
+
+def test_a_brief_already_on_disk_is_adopted_without_a_session_or_any_budget(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A brief lying in ``BRIEFS_DIR`` is the ticket's brief; nothing is paid to rewrite it.
+
+    ``/ticket-brief`` is also run by hand, and the database can be reset while the
+    briefs directory survives, so CON-7 arrives with two old dated pairs already
+    written, plus a newer ``.html`` whose ``.md`` is missing — half a brief, which must
+    not be chosen. The newest whole pair is adopted however old it is, no session is
+    started or recorded for CON-7, and the adoption spends none of the run's budget:
+    with a ceiling of one session, CON-8 is still briefed in the same run.
+    """
+    cron_settings.CRON_MAX_SESSIONS_PER_RUN = 1
+    linear_transport.serve("linear/assigned_page1.json")
+    fake_processes.on("claude", stdout=fakes.claude_result())
+
+    briefs_dir = Path(cron_settings.BRIEFS_DIR)
+    ages = {"2025-01-02": 1_700_000_000, "2025-03-04": 1_710_000_000}
+    for date, mtime in ages.items():
+        for suffix in (".md", ".html"):
+            path = briefs_dir / f"{date}-CON-7{suffix}"
+            path.write_text(f"{date} brief")
+            os.utime(path, (mtime, mtime))
+    half = briefs_dir / "2025-05-06-CON-7.html"
+    half.write_text("half a brief")
+    os.utime(half, (1_720_000_000, 1_720_000_000))
+
+    run_cron(client)
+
+    assert briefed_identifiers(fake_processes) == ["CON-8"]
+
+    con7 = next(
+        ticket
+        for ticket in client.get("/tickets").json()
+        if ticket["linear_identifier"] == "CON-7"
+    )
+    assert client.get(f"/tickets/{con7['id']}").json()["brief"] == {
+        "md_path": str(briefs_dir / "2025-03-04-CON-7.md"),
+        "html_path": str(briefs_dir / "2025-03-04-CON-7.html"),
+    }
+    assert [
+        s for s in client.get("/sessions").json() if s["ticket_id"] == con7["id"]
+    ] == []
+    assert models.TicketBrief.objects.get(ticket_id=con7["id"]).session is None
+
+    run_cron(client)
+
+    assert briefed_identifiers(fake_processes) == ["CON-8"]

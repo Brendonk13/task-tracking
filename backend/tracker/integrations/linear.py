@@ -10,6 +10,7 @@ for real while no request leaves the machine. Production leaves it ``None``, whi
 httpx's own default transport.
 """
 
+import json
 from dataclasses import dataclass, field
 
 import httpx
@@ -29,22 +30,37 @@ ISSUE_FIELDS = """
       url
       branchName
       state { name type }
+      assignee { email }
       project { name }
       labels { nodes { name } }
 """
 
-# One page of the issues assigned to a person and sitting in Todo. Linear calls that
-# column's state type ``unstarted``; the type is asked for rather than the name so a
-# team that renames the column is still read. Work already started, still in the
-# backlog, or finished is dropped by Linear rather than by us, so the wire stays small.
+# Linear's state types for the two columns this app treats specially, whatever a team
+# has named them: the backlog, which the list page hides by default, and Todo, which
+# Linear calls ``unstarted`` and which is the only column the cron briefs.
+BACKLOG_STATE_TYPE = "backlog"
+TODO_STATE_TYPE = "unstarted"
+
+# Linear's state types the cron never reads. Finished work is over, and triage is an
+# inbox of issues nobody has accepted yet, so neither is ours to track until a person
+# moves it on.
+IGNORED_STATE_TYPES = ("triage", "completed", "canceled")
+
+# One page of the issues assigned to a person that are still open and accepted: every
+# state type except the ignored ones, so backlog, Todo (``unstarted``) and work already
+# started all come back. The types are asked for rather than the column names so a team
+# that renames a column is still read. The dropping is Linear's, so the wire stays small
+# — and the backlog is kept, because a ticket moving Backlog to Todo has to be noticed
+# on a later pass, which it could not be if the backlog were never read. The email is
+# matched ignoring case, since Linear keeps whatever case the address was typed in.
 ASSIGNED_ISSUES_QUERY = f"""
 query AssignedIssues($email: String!, $after: String) {{
   issues(
     first: 50
     after: $after
     filter: {{
-      assignee: {{ email: {{ eq: $email }} }}
-      state: {{ type: {{ eq: "unstarted" }} }}
+      assignee: {{ email: {{ eqIgnoreCase: $email }} }}
+      state: {{ type: {{ nin: {json.dumps(list(IGNORED_STATE_TYPES))} }} }}
     }}
   ) {{
     nodes {{{ISSUE_FIELDS}    }}
@@ -86,12 +102,14 @@ class LinearIssue:
     branch_name: str = ""
     state_name: str = ""
     state_type: str = ""
+    assignee_email: str = ""
     project: str | None = None
     labels: list[str] = field(default_factory=list)
 
     @classmethod
     def from_node(cls, node: dict) -> "LinearIssue":
         state = node.get("state") or {}
+        assignee = node.get("assignee") or {}
         project = node.get("project") or {}
         labels = (node.get("labels") or {}).get("nodes") or []
         return cls(
@@ -105,6 +123,7 @@ class LinearIssue:
             branch_name=node.get("branchName") or "",
             state_name=state.get("name") or "",
             state_type=state.get("type") or "",
+            assignee_email=assignee.get("email") or "",
             project=project.get("name"),
             labels=[label["name"] for label in labels],
         )
@@ -117,8 +136,8 @@ class LinearClient:
         self._api_key = api_key
         self._transport = transport
 
-    def assigned_todo_issues(self, email: str) -> list[LinearIssue]:
-        """Every issue assigned to ``email`` and in Todo, across all pages.
+    def assigned_open_issues(self, email: str) -> list[LinearIssue]:
+        """Every issue assigned to ``email`` that is not in triage, done or cancelled.
 
         Linear answers one page at a time, so a caller that read only the first page
         would silently drop work. The cursor comes from the server's ``pageInfo``
@@ -127,6 +146,11 @@ class LinearClient:
         A server that keeps saying ``hasNextPage`` while handing back the cursor we
         just sent would spin this loop forever inside an unattended cron. That page is
         the one we already have, so it is dropped and the walk ends there.
+
+        The query already narrows by assignee and state, but the cron imports whatever
+        this returns without looking again, so each issue is checked against the same
+        two rules on the way out: a filter Linear ignored or misread must not fill the
+        tracker with someone else's work or with triage.
         """
         issues: list[LinearIssue] = []
         after: str | None = None
@@ -138,7 +162,12 @@ class LinearClient:
             if after is not None and cursor == after:
                 return issues
 
-            issues.extend(LinearIssue.from_node(node) for node in page["nodes"])
+            issues.extend(
+                issue
+                for issue in map(LinearIssue.from_node, page["nodes"])
+                if issue.assignee_email.lower() == email.lower()
+                and issue.state_type not in IGNORED_STATE_TYPES
+            )
             if not page_info.get("hasNextPage") or not cursor:
                 return issues
             after = cursor

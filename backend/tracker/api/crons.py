@@ -77,10 +77,10 @@ def start_explain_diffs_run(request):
 
     This is meant to be hit every minute by a system cron line, so it answers the way a
     pass trigger does — 202 with a run it started, 200 with the one already in flight —
-    with one addition: when no marked PR's interval has run out there is nothing for a
-    run to do, and it answers 204 without recording one. A row per minute that says
-    "nothing was due" would bury the runs that did something, and the history is where
-    a person goes to find those.
+    with one addition: when no marked PR's interval has run out and no commit range is
+    waiting to be explained there is nothing for a run to do, and it answers 204 without
+    recording one. A row per minute that says "nothing was due" would bury the runs that
+    did something, and the history is where a person goes to find those.
 
     A run already in flight is joined before anything is counted, so a long explanation
     is followed rather than doubled, whether or not more PRs have fallen due behind it.
@@ -89,7 +89,7 @@ def start_explain_diffs_run(request):
     running = crons.running_run(models.CronRunKind.EXPLAIN_DIFFS)
     if running is not None:
         return Status(200, running)
-    if not diff_explanations.pull_requests_due(timezone.now()):
+    if not diff_explanations.work_due(timezone.now()):
         return Status(204, None)
     return start_or_join(models.CronRunKind.EXPLAIN_DIFFS)
 

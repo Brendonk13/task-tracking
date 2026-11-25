@@ -66,7 +66,11 @@ class LinearWire:
         self.bodies: list[dict] = []
 
     def serve(self, *fixture_names: str, status: int = 200) -> None:
-        payloads = [fixture_json(name) for name in fixture_names]
+        self.serve_payloads(*(fixture_json(name) for name in fixture_names), status=status)
+
+    def serve_payloads(self, *payloads: dict, status: int = 200) -> None:
+        """``serve``, for a test that edits a fixture before it goes on the wire."""
+        payloads = list(payloads)
 
         def handler(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)

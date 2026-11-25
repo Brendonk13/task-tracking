@@ -11,6 +11,7 @@ from pathlib import Path
 from django.conf import settings
 
 from tracker import models
+from tracker.integrations import linear
 from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
 from tracker.services import sessions
 
@@ -112,15 +113,59 @@ def repo_directory() -> str:
 
 
 def tickets_needing_brief():
-    """Tickets from Linear that no brief session has ever been started for.
+    """Tickets in Linear's Todo that have no brief and were never handed to a session.
+
+    Only Todo is briefed. The cron imports every open issue, but a brief is paid work
+    written for the person about to pick the ticket up: one in the backlog is not ready
+    to be picked up, and one already started has somebody on it who has read it. A
+    backlog ticket moved to Todo is offered on the pass that notices the move, because
+    the import refreshes the stored state.
 
     The cron passes over the same open issues every fifteen minutes, so "needs a brief"
-    has to mean "was never handed to a session", not "has no brief yet" — otherwise a
-    still-running session would be started again on the next pass.
+    has to mean "was never handed to a session" as well as "has no brief yet" —
+    otherwise a still-running or failed session would be started again on the next
+    pass, and a ticket briefed some other way (adopted from disk, say) would be briefed
+    a second time.
     """
-    return models.Ticket.objects.filter(linear_identifier__isnull=False).exclude(
-        sessions__purpose=models.SessionPurpose.TICKET_BRIEF
+    return (
+        models.Ticket.objects.filter(
+            linear_identifier__isnull=False,
+            linear_state_type=linear.TODO_STATE_TYPE,
+            brief__isnull=True,
+        )
+        .exclude(sessions__purpose=models.SessionPurpose.TICKET_BRIEF)
+        .order_by("id")
     )
+
+
+def newest_brief_on_disk(
+    ticket: models.Ticket, *, since: float | None = None
+) -> tuple[str, str] | None:
+    """The newest ``(md, html)`` pair in ``BRIEFS_DIR`` about ``ticket``, if any.
+
+    The skill names a brief ``<date>-<identifier>.html`` with the ``.md`` beside it, so
+    the directory listing is a source for the paths that needs no session to vouch for
+    it. An ``.html`` without its ``.md`` is half a brief and does not count. The newest
+    match wins, because a later run about the same ticket describes it better. ``since``
+    is a timestamp to ignore anything older than, for a caller that must not claim an
+    earlier run's work as its own.
+    """
+    briefs_dir = Path(settings.BRIEFS_DIR)
+    if not briefs_dir.is_dir():
+        return None
+    candidates = []
+    for html in briefs_dir.glob(f"*-{ticket.linear_identifier}.html"):
+        md = html.with_suffix(".md")
+        if not md.is_file():
+            continue
+        mtime = html.stat().st_mtime
+        if since is not None and mtime < since:
+            continue
+        candidates.append((mtime, str(md), str(html)))
+    if not candidates:
+        return None
+    _mtime, md, html = max(candidates)
+    return md, html
 
 
 def brief_files_on_disk(
@@ -128,27 +173,30 @@ def brief_files_on_disk(
 ) -> tuple[str, str] | None:
     """Find the brief this run left behind when it never said where it put it.
 
-    The skill names a brief ``<date>-<identifier>.html`` with the ``.md`` beside it, so
-    the directory listing is a second source for the paths — the artefact is the point
-    of the run, and losing it because the model went quiet would be the tracker's fault
-    rather than the session's. Only files written since the session row was created
-    count, so a brief left by an earlier run about the same ticket is never claimed as
-    this run's work, and the newest match wins because the run may have rewritten it.
+    The artefact is the point of the run, and losing it because the model went quiet
+    would be the tracker's fault rather than the session's, so the naming convention is
+    the fallback. Only files written since the session row was created count, so a
+    brief left by an earlier run about the same ticket is never claimed as this run's.
     """
-    briefs_dir = Path(settings.BRIEFS_DIR)
-    if not briefs_dir.is_dir():
+    return newest_brief_on_disk(ticket, since=session.created_at.timestamp())
+
+
+def adopt_brief_on_disk(ticket: models.Ticket) -> models.TicketBrief | None:
+    """Take a brief already in ``BRIEFS_DIR`` as the ticket's, instead of paying for one.
+
+    ``/ticket-brief`` is also run by hand, and the tracker's own database can be reset
+    while the briefs directory survives, so a ticket can arrive whose brief is already
+    written. Starting a session to write it again would spend budget on work that is
+    done, so the newest pair on disk is recorded as the ticket's brief, whatever its
+    age. No session produced it as far as the tracker knows, so none is linked.
+    """
+    found = newest_brief_on_disk(ticket)
+    if found is None:
         return None
-    started = session.created_at.timestamp()
-    candidates = []
-    for html in briefs_dir.glob(f"*-{ticket.linear_identifier}.html"):
-        md = html.with_suffix(".md")
-        if not md.is_file() or html.stat().st_mtime < started:
-            continue
-        candidates.append((html.stat().st_mtime, md, html))
-    if not candidates:
-        return None
-    _mtime, md, html = max(candidates)
-    return str(md), str(html)
+    md_path, html_path = found
+    return models.TicketBrief.objects.create(
+        ticket=ticket, md_path=md_path, html_path=html_path, session=None
+    )
 
 
 def store_brief(
@@ -227,6 +275,10 @@ def write_briefs(run: models.CronRun) -> list[models.Session]:
     done — a session left reading ``running`` after its process died would be a lie to
     whoever is watching the sessions page.
 
+    A ticket whose brief is already on disk is adopted rather than briefed, and that
+    is checked before the budget: adopting costs nothing, so a run with no sessions
+    left still picks up every brief that is lying there.
+
     Only as many sessions are started as the run's remaining budget allows; the tickets
     that do not fit simply wait, because ``tickets_needing_brief`` will still offer them
     on the next pass. The work is deferred, never dropped.
@@ -235,8 +287,10 @@ def write_briefs(run: models.CronRun) -> list[models.Session]:
     directory = repo_directory()
     started = []
     for ticket in tickets_needing_brief():
+        if adopt_brief_on_disk(ticket) is not None:
+            continue
         if sessions.remaining_session_budget(run) <= 0:
-            break
+            continue
         session = sessions.create_managed_session(
             purpose=models.SessionPurpose.TICKET_BRIEF,
             directory=directory,

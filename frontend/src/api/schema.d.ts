@@ -11,7 +11,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Tickets */
+        /**
+         * List Tickets
+         * @description List tickets, filtered by any of the query parameters given.
+         *
+         *     ``backlog`` is about the column the ticket's Linear issue sits in: ``false`` hides
+         *     the tickets whose issue is in Linear's backlog, ``true`` shows only those, and
+         *     leaving it out shows everything. The cron imports the backlog so a move to Todo is
+         *     noticed, but a backlog ticket is not work anybody should pick up yet, so the list
+         *     page asks for ``false`` by default. A ticket that never came from Linear has no
+         *     column, so it is never backlog.
+         */
         get: operations["tracker_api_tickets_list_tickets"];
         put?: never;
         /** Create Ticket */
@@ -35,8 +45,8 @@ export interface paths {
          * Import Tickets
          * @description Import the Linear issues these URLs point at, whatever state they are in.
          *
-         *     The cron only sweeps Todo, so this is how an issue in any other column — or one
-         *     assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
+         *     The cron only sweeps open issues assigned to one person, so this is how a finished
+         *     issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
          *     order given: ``imported``, ``adopted`` (a hand-raised ticket gained its Linear
          *     link), ``exists``, ``invalid_url`` or ``not_found``. A URL given twice is answered
          *     once. When Linear itself cannot be reached no URL is to blame, so the whole call
@@ -292,10 +302,10 @@ export interface paths {
          *
          *     This is meant to be hit every minute by a system cron line, so it answers the way a
          *     pass trigger does — 202 with a run it started, 200 with the one already in flight —
-         *     with one addition: when no marked PR's interval has run out there is nothing for a
-         *     run to do, and it answers 204 without recording one. A row per minute that says
-         *     "nothing was due" would bury the runs that did something, and the history is where
-         *     a person goes to find those.
+         *     with one addition: when no marked PR's interval has run out and no commit range is
+         *     waiting to be explained there is nothing for a run to do, and it answers 204 without
+         *     recording one. A row per minute that says "nothing was due" would bury the runs that
+         *     did something, and the history is where a person goes to find those.
          *
          *     A run already in flight is joined before anything is counted, so a long explanation
          *     is followed rather than doubled, whether or not more PRs have fallen due behind it.
@@ -506,6 +516,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pull-requests/{pull_request_id}/commits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Commits
+         * @description A page of the PR's commits, newest first, read from GitHub on every call.
+         *
+         *     Not cached on the PR row: the list changes with every push, is only wanted when a
+         *     person opens it, and a stale copy would offer ranges that are no longer on the
+         *     branch. ``limit`` is capped at ``MAX_PAGE_SIZE`` rather than refused above it, since
+         *     a caller asking for more is served the most there is to give.
+         */
+        get: operations["tracker_api_pull_requests_list_commits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pull-requests/{pull_request_id}/commit-explanations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Commit Explanations
+         * @description Every range of this PR anyone asked to have explained, oldest request first.
+         *
+         *     The commits listing only shows each commit's own explanation, so a wider range —
+         *     three pushes at once, say — would have nowhere to appear without this.
+         */
+        get: operations["tracker_api_pull_requests_list_commit_explanations"];
+        put?: never;
+        /**
+         * Request Commit Explanation
+         * @description Ask for the change from ``base_sha`` to ``head_sha`` to be explained.
+         *
+         *     201 with a new ``pending`` row the explain-diffs cron will pick up; 200 with the row
+         *     that already covers exactly this range, so pressing the button twice never pays for
+         *     a second session. A range that failed is put back to ``pending`` by asking again,
+         *     which is how a person retries. 400 when the range is not one that can be explained
+         *     — see ``commit_ranges.validated_range`` — with a message that says why; 502 when
+         *     GitHub cannot be asked.
+         *
+         *     Like the explain-diff interval this is a request about how the tracker reads a PR,
+         *     not a fact about the work, so no actor is asked for and no timeline entry is written.
+         */
+        post: operations["tracker_api_pull_requests_request_commit_explanation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -580,6 +652,10 @@ export interface components {
             linear_url: string | null;
             /** Linear Identifier */
             linear_identifier: string | null;
+            /** Linear State Name */
+            linear_state_name: string;
+            /** Linear State Type */
+            linear_state_type: string;
             /** Project */
             project: string | null;
             /** Labels */
@@ -624,6 +700,10 @@ export interface components {
             linear_url: string | null;
             /** Linear Identifier */
             linear_identifier: string | null;
+            /** Linear State Name */
+            linear_state_name: string;
+            /** Linear State Type */
+            linear_state_type: string;
             /** Project */
             project: string | null;
             /** Labels */
@@ -1129,6 +1209,106 @@ export interface components {
             /** Interval Minutes */
             interval_minutes: number | null;
         };
+        /**
+         * CommitRangeExplanation
+         * @description One asked-for explanation of the change from ``base_sha`` to ``head_sha``.
+         *
+         *     Both shas are full commit ids, whatever the request that made the row said. The
+         *     HTML comes from ``GET /pull-requests/{id}/commit-explanations/{explanation_id}``
+         *     once ``status`` is ``done``; ``error`` says why when it is ``failed``.
+         */
+        CommitRangeExplanation: {
+            /** Id */
+            id: number;
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+            status: components["schemas"]["CommitRangeExplanationStatus"];
+            /** Error */
+            error: string;
+            session: components["schemas"]["Actor"] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * CommitRangeExplanationStatus
+         * @description Where one asked-for explanation of a commit range has got to.
+         *
+         *     ``pending`` is a request nobody has picked up; the explain-diffs cron takes those.
+         *     ``running`` has a session working on it. ``done`` has a file to read. ``failed`` is
+         *     a run that died or never could start, and is what a retry resets to ``pending``.
+         * @enum {string}
+         */
+        CommitRangeExplanationStatus: "pending" | "running" | "done" | "failed";
+        /**
+         * PullRequestCommitItem
+         * @description One commit of a PR, with what its own diff is measured against.
+         *
+         *     ``base_sha`` is the commit before this one on the PR — the PR's fork point for the
+         *     oldest — so ``base_sha..sha`` is exactly this commit's change, and ``compare_url``
+         *     is that same range on GitHub. ``explanation`` is the stored explanation of exactly
+         *     that range, if one was ever asked for; a wider range that happens to end here is
+         *     not this commit's explanation, and is listed with the PR's explanations instead.
+         */
+        PullRequestCommitItem: {
+            /** Sha */
+            sha: string;
+            /** Short Sha */
+            short_sha: string;
+            /** Headline */
+            headline: string;
+            /** Committed At */
+            committed_at: string | null;
+            /** Author */
+            author: string;
+            /** Base Sha */
+            base_sha: string;
+            /** Compare Url */
+            compare_url: string;
+            explanation?: components["schemas"]["CommitRangeExplanation"] | null;
+        };
+        /**
+         * PullRequestCommitsPage
+         * @description A page of a PR's commits, newest first, read live from GitHub.
+         *
+         *     ``total`` is every commit on the PR and ``next_offset`` is where the next page
+         *     starts, or null when this page was the last. ``base_sha`` is the commit the PR grew
+         *     from, so a range can be asked for from before its first commit.
+         */
+        PullRequestCommitsPage: {
+            /** Items */
+            items: components["schemas"]["PullRequestCommitItem"][];
+            /** Total */
+            total: number;
+            /** Offset */
+            offset: number;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Base Sha */
+            base_sha: string;
+        };
+        /**
+         * CommitRangeExplanationIn
+         * @description The range a person wants explained: everything after ``base_sha`` up to ``head_sha``.
+         *
+         *     Short or full shas; the endpoint resolves both against the PR's own commits, so
+         *     what is stored is always the full id.
+         */
+        CommitRangeExplanationIn: {
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -1146,6 +1326,7 @@ export interface operations {
                 needs_human_eyes?: boolean | null;
                 status?: string[];
                 parent?: number | null;
+                backlog?: boolean | null;
             };
             header?: never;
             path?: never;
@@ -1827,6 +2008,88 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PullRequestItem"];
+                };
+            };
+        };
+    };
+    tracker_api_pull_requests_list_commits: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                pull_request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestCommitsPage"];
+                };
+            };
+        };
+    };
+    tracker_api_pull_requests_list_commit_explanations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pull_request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitRangeExplanation"][];
+                };
+            };
+        };
+    };
+    tracker_api_pull_requests_request_commit_explanation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pull_request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommitRangeExplanationIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitRangeExplanation"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitRangeExplanation"];
                 };
             };
         };

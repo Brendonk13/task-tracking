@@ -10,7 +10,8 @@
           "priority": 1,
           "url": "https://linear.app/avantos/issue/CON-21/retry-the-external-handoff-dispatch-on-a-502",
           "branchName": "brendonkeirle/con-21-retry-the-external-handoff-dispatch-on-a-502",
-          "state": { "name": "In Progress", "type": "started" },
+          "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Action Platform" },
           "labels": { "nodes": [{ "name": "bug" }, { "name": "backend" }] }
         },
@@ -23,6 +24,7 @@
           "url": "https://linear.app/avantos/issue/CON-22/document-the-saml-assertion-signing-keys",
           "branchName": "brendonkeirle/con-22-document-the-saml-assertion-signing-keys",
           "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": null,
           "labels": { "nodes": [] }
         },
@@ -35,6 +37,7 @@
           "url": "https://linear.app/avantos/issue/CON-23/flaky-auto-save-validation-test",
           "branchName": "brendonkeirle/con-23-flaky-auto-save-validation-test",
           "state": { "name": "Backlog", "type": "backlog" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Forms" },
           "labels": { "nodes": [{ "name": "infra" }] }
         },
@@ -47,6 +50,7 @@
           "url": "https://linear.app/avantos/issue/CON-24/blueprint-graph-editor-loses-focus-after-an-undo",
           "branchName": "brendonkeirle/con-24-blueprint-graph-editor-loses-focus-after-an-undo",
           "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Forms" },
           "labels": { "nodes": [{ "name": "frontend" }] }
         },
@@ -58,12 +62,16 @@
           "priority": 3,
           "url": "https://linear.app/avantos/issue/CON-25/pizza-tracker-shows-a-stale-action-run-state",
           "branchName": "brendonkeirle/con-25-pizza-tracker-shows-a-stale-action-run-state",
-          "state": { "name": "In Review", "type": "started" },
+          "state": { "name": "Todo", "type": "unstarted" },
+          "assignee": { "email": "brendon.keirle@avantos.ai" },
           "project": { "name": "Action Platform" },
           "labels": { "nodes": [{ "name": "bug" }] }
         }
       ],
-      "pageInfo": { "hasNextPage": false, "endCursor": "eyJpZCI6IkNPTi0yNSJ9" }
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "eyJpZCI6IkNPTi0yNSJ9"
+      }
     }
   }
 }

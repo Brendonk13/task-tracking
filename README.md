@@ -134,14 +134,22 @@ and a run is one of two kinds: a `pass` over the outside world, every fifteen mi
 an `explain_diffs` run, every minute, that keeps explanations of marked PRs current (see
 "Explaining PR diffs"). A pass does four steps, always in this order:
 
-1. **Import Linear tickets.** Issues assigned to `LINEAR_ASSIGNEE_EMAIL` and in Todo (Linear
-   state type `unstarted`) become tickets, with their identifier, priority, URL, project,
-   and labels. Issues in other states are not imported; use `POST /api/tickets/import` for
-   those. An issue this app already has a ticket for is left alone. A ticket a human raised
-   by hand and pasted the Linear URL into is adopted, not duplicated. Each new ticket raises
-   a `new_ticket` alert.
-2. **Write briefs.** Every imported ticket that has never been handed to a brief session
-   gets one: a headless Claude Code session running `/ticket-brief`, opus, high effort. The
+1. **Import Linear tickets.** Open issues assigned to `LINEAR_ASSIGNEE_EMAIL` become
+   tickets, with their identifier, priority, URL, project, labels, and Linear state
+   (`linear_state_name`, `linear_state_type`). "Open" is every Linear state type except
+   `triage`, `completed` and `canceled`: backlog, Todo (`unstarted`), and started. Issues
+   in triage and finished issues are not imported; use `POST /api/tickets/import` for
+   those. For an issue this app
+   already has a ticket for, only the Linear state is updated, and only when it changed.
+   This is how a move from Backlog to Todo gets noticed. A ticket a human raised by hand
+   and pasted the Linear URL into is adopted, not duplicated. Each new ticket raises a
+   `new_ticket` alert.
+2. **Write briefs.** Every ticket in Todo (Linear state type `unstarted`) that has no
+   brief, and that was never handed to a brief session, gets one. First the cron looks in
+   `BRIEFS_DIR` for a brief that is already there (`*-<identifier>.html` with the `.md`
+   beside it, of any age). If it finds one, it records the newest pair as the ticket's
+   brief, starts no session, and spends none of the run's session budget. Otherwise it
+   starts a headless Claude Code session running `/ticket-brief`, opus, high effort. The
    session row is written before the process starts, so it is visible on the sessions page
    while it runs. The brief's `md_path` and `html_path` land on the ticket, and
    `GET /api/tickets/{id}/brief` serves the HTML.
@@ -304,7 +312,7 @@ on.
 | Variable | What it is | Blank means |
 |---|---|---|
 | `LINEAR_API_KEY` | Linear personal API key, sent as the raw `Authorization` header. Used read-only. | Ticket import is skipped, and `POST /api/tickets/import` answers `400`. |
-| `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person and in Todo are the ones the cron imports. | Ticket import is skipped. |
+| `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person (matched ignoring case) that are not in triage, completed or canceled are the ones the cron imports. | Ticket import is skipped. |
 | `GITHUB_USER` | GitHub login whose open PRs are imported. Comments by this login count as answers, so they never become pending. | PR import and comment triage are skipped. |
 | `GITHUB_REPOS` | Repos to import from, comma separated `owner/repo`. | PR import is skipped. |
 | `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps of that run's kind. |
@@ -546,6 +554,7 @@ List tickets as `TicketListItem[]` (a plain array). Query parameters:
 | `status` | any status name, repeatable | `?status=blocked&status=needs-help` returns tickets in either status (OR). Unknown names match nothing. |
 | `needs_human_eyes` | `true` / `false` | Omit to return both. |
 | `parent` | a ticket id | Returns the sub-tickets of that ticket. An unknown id matches nothing. |
+| `backlog` | `true` / `false` | Filters on the Linear state type `backlog`. `false` removes backlog tickets, `true` returns only backlog tickets. Omit to return both. A ticket with no Linear state is not backlog. The ticket list page sends `false` until you select "Show backlog". |
 | `sort` | `created_at` (default), `updated_at`, `priority` | `priority` orders `urgent > high > medium > low > none`. `updated_at` bumps on every non-no-op mutation, including comments, so it means "recent activity". |
 | `order` | `desc` (default), `asc` | Ties break on `created_at`, then `id`, in the same direction. |
 
@@ -562,6 +571,9 @@ curl -s 'http://localhost:8000/api/tickets?status=blocked&status=needs-help'
     "status": "blocked",
     "needs_human_eyes": false,
     "linear_url": null,
+    "linear_identifier": null,
+    "linear_state_name": "",
+    "linear_state_type": "",
     "project": "avantos",
     "labels": ["ai", "docs"],
     "created_at": "2026-09-13T04:21:36.835Z",
@@ -849,8 +861,8 @@ curl -s http://localhost:8000/api/tickets/1/brief -o brief.html
 #### `POST /api/tickets/import`
 
 Imports the Linear issues that a list of URLs points to. Use it for issues the cron does
-not import: issues that are not in Todo, or that are assigned to another person. The
-issue's state and assignee are not checked. The rules are the same as the cron's: a new
+not import: issues in triage, issues that are completed or canceled, or issues assigned
+to another person. The issue's state and assignee are not checked. The rules are the same as the cron's: a new
 ticket gets tags and a `new_ticket` alert, and a hand-made ticket with the same identifier
 is adopted.
 

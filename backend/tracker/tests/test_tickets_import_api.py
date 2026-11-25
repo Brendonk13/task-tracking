@@ -1,6 +1,7 @@
 """``POST /tickets/import``: a person names Linear issues by URL and they become tickets.
 
-The cron only sweeps Todo, so this is the way in for everything else. Linear is faked
+The cron only sweeps the open issues assigned to one person, so this is the way in for
+everything else. Linear is faked
 at its HTTP boundary (``linear_transport``), so the query and the parsing run for real.
 """
 
@@ -23,7 +24,12 @@ def import_urls(client, *urls):
 def test_a_started_issue_is_imported_with_its_values_tags_and_a_new_ticket_alert(
     client, cron_settings, linear_transport
 ):
-    """The issue is in progress, which the cron would skip; a person asked, so it comes in."""
+    """A person asked for the issue, so it comes in — with the Linear column it is in.
+
+    The column is stored the same way the cron stores it, because it is what decides
+    whether the ticket is briefed and whether the list hides it as backlog, however the
+    ticket arrived.
+    """
     linear_transport.serve("linear/issue_con9.json")
 
     [result] = import_urls(client, CON9["url"])
@@ -37,6 +43,8 @@ def test_a_started_issue_is_imported_with_its_values_tags_and_a_new_ticket_alert
     assert ticket["priority"] == "high"
     assert ticket["project"] == "Action Platform"
     assert ticket["labels"] == ["backend"]
+    assert ticket["linear_state_name"] == CON9["state"]["name"]
+    assert ticket["linear_state_type"] == CON9["state"]["type"]
 
     alerts = client.get("/alerts").json()
     assert [(a["kind"], a["message"]) for a in alerts] == [
@@ -92,6 +100,7 @@ def test_a_hand_made_ticket_for_the_issue_is_adopted(
     ticket = client.get(f"/tickets/{result['ticket_id']}").json()
     assert ticket["title"] == "Webhook retries"
     assert ticket["linear_identifier"] == "CON-9"
+    assert ticket["linear_state_type"] == CON9["state"]["type"]
     assert len(client.get("/tickets").json()) == 1
 
 

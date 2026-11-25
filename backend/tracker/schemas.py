@@ -8,6 +8,7 @@ from pydantic import Field, field_validator, model_validator
 from tracker.models import (
     FINISHED_TASK_STATES,
     AlertKind,
+    CommitRangeExplanationStatus,
     CronRunKind,
     CronRunStatus,
     CronRunTrigger,
@@ -216,6 +217,10 @@ class TicketListItem(Schema):
     needs_human_eyes: bool
     linear_url: str | None
     linear_identifier: str | None
+    # The Linear column, as the import last saw it ("Todo" / "unstarted"); both are
+    # blank for a ticket raised here. Read-only: Linear is where the column is moved.
+    linear_state_name: str
+    linear_state_type: str
     project: str | None
     labels: list[str]
     parent_id: int | None
@@ -523,6 +528,76 @@ class ExplainDiffIn(Schema):
     """
 
     interval_minutes: Annotated[int, Field(ge=1)] | None
+
+
+SHA_PATTERN = r"^[0-9a-fA-F]{7,64}$"
+"""A commit id as a person would paste it: at least git's seven-character short form."""
+
+
+class CommitRangeExplanation(Schema):
+    """One asked-for explanation of the change from ``base_sha`` to ``head_sha``.
+
+    Both shas are full commit ids, whatever the request that made the row said. The
+    HTML comes from ``GET /pull-requests/{id}/commit-explanations/{explanation_id}``
+    once ``status`` is ``done``; ``error`` says why when it is ``failed``.
+    """
+
+    id: int
+    base_sha: str
+    head_sha: str
+    status: CommitRangeExplanationStatus
+    error: str
+    # The session that wrote it or died trying; null until one started, and once that
+    # session row is gone.
+    session: Actor | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PullRequestCommitItem(Schema):
+    """One commit of a PR, with what its own diff is measured against.
+
+    ``base_sha`` is the commit before this one on the PR — the PR's fork point for the
+    oldest — so ``base_sha..sha`` is exactly this commit's change, and ``compare_url``
+    is that same range on GitHub. ``explanation`` is the stored explanation of exactly
+    that range, if one was ever asked for; a wider range that happens to end here is
+    not this commit's explanation, and is listed with the PR's explanations instead.
+    """
+
+    sha: str
+    short_sha: str
+    headline: str
+    committed_at: datetime | None
+    author: str
+    base_sha: str
+    compare_url: str
+    explanation: CommitRangeExplanation | None = None
+
+
+class PullRequestCommitsPage(Schema):
+    """A page of a PR's commits, newest first, read live from GitHub.
+
+    ``total`` is every commit on the PR and ``next_offset`` is where the next page
+    starts, or null when this page was the last. ``base_sha`` is the commit the PR grew
+    from, so a range can be asked for from before its first commit.
+    """
+
+    items: list[PullRequestCommitItem]
+    total: int
+    offset: int
+    next_offset: int | None
+    base_sha: str
+
+
+class CommitRangeExplanationIn(Schema):
+    """The range a person wants explained: everything after ``base_sha`` up to ``head_sha``.
+
+    Short or full shas; the endpoint resolves both against the PR's own commits, so
+    what is stored is always the full id.
+    """
+
+    base_sha: Annotated[str, Field(pattern=SHA_PATTERN)]
+    head_sha: Annotated[str, Field(pattern=SHA_PATTERN)]
 
 
 class PullRequestPatch(Schema):

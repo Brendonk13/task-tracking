@@ -1,5 +1,6 @@
 import pytest
 
+from tracker import models
 from tracker.tests.conftest import register_session
 
 pytestmark = pytest.mark.django_db
@@ -145,6 +146,38 @@ def test_list_tickets_filter_by_single_status(client):
     assert unknown.json() == []
 
 
+def test_list_tickets_backlog_filter_hides_shows_or_ignores_linear_backlog(client):
+    """``backlog`` is a three-way filter on the Linear column (none / hide / only).
+
+    Three tickets: one whose issue is in Linear's backlog, one in Todo, and one raised
+    here that never had a column. The column is only ever written by the import, so it
+    is set on the rows directly rather than faking a Linear round trip for each. A
+    ticket with no column is not backlog, so ``false`` keeps it and ``true`` drops it.
+    """
+    actor = register_session(client)["session_id"]
+    in_backlog = create_ticket(client, actor, "Someday")
+    in_todo = create_ticket(client, actor, "Next up")
+    hand_made = create_ticket(client, actor, "Raised here")
+    models.Ticket.objects.filter(id=in_backlog).update(
+        linear_state_name="Backlog", linear_state_type="backlog"
+    )
+    models.Ticket.objects.filter(id=in_todo).update(
+        linear_state_name="Todo", linear_state_type="unstarted"
+    )
+
+    def ids(query: str) -> set[int]:
+        response = client.get(f"/tickets{query}")
+        assert response.status_code == 200, response.content
+        return {row["id"] for row in response.json()}
+
+    assert ids("") == {in_backlog, in_todo, hand_made}
+    assert ids("?backlog=false") == {in_todo, hand_made}
+    assert ids("?backlog=true") == {in_backlog}
+
+    row = next(r for r in client.get("/tickets").json() if r["id"] == in_backlog)
+    assert (row["linear_state_name"], row["linear_state_type"]) == ("Backlog", "backlog")
+
+
 def test_list_tickets_filter_by_multiple_statuses_is_or(client):
     session = register_session(client)
     actor = session["session_id"]
@@ -232,6 +265,8 @@ def test_list_tickets_includes_status_and_needs_human_eyes_per_row(client):
         "labels": ["ai", "infra"],
         "linear_url": linear_url,
         "linear_identifier": None,
+        "linear_state_name": "",
+        "linear_state_type": "",
         "parent_id": None,
         "created_at": detail_body["created_at"],
         "updated_at": detail_body["updated_at"],

@@ -13,7 +13,16 @@ from ninja.responses import Status
 
 from tracker import models, schemas
 from tracker.integrations import linear
-from tracker.services import actors, automations, changes, linear_import, tags
+from tracker.services import (
+    actors,
+    automations,
+    changes,
+    diff_explanations,
+    linear_import,
+    on_demand,
+    tags,
+    ticket_checks,
+)
 from tracker.services import tasks as task_service
 from tracker.services import tickets as ticket_service
 
@@ -45,17 +54,35 @@ def _tickets():
 
 
 def _detail(ticket_id: int) -> models.Ticket:
-    """Load one ticket as ``TicketDetail`` needs it: tags, parent, children, timeline, actors."""
+    """Load one ticket as ``TicketDetail`` needs it: tags, parent, children, timeline, actors.
+
+    The last on-demand run of each automation and the newest diff explanation are not
+    relations of the ticket row, so they are looked up here and attached, the way the
+    timeline's actors are.
+    """
     ticket = get_object_or_404(
         _tickets().select_related("parent", "brief").prefetch_related(
             Prefetch("timeline", queryset=models.TimelineEntry.objects.order_by("created_at", "id")),
             Prefetch("children", queryset=_tickets().order_by("created_at", "id")),
             Prefetch("tasks", queryset=task_service.queryset().order_by("created_at", "id")),
             "pull_requests",
+            # Each row's history comes with its session, which the page names and
+            # offers to resume.
+            Prefetch(
+                "requirements__checks",
+                queryset=models.RequirementCheck.objects.select_related("session"),
+            ),
+            Prefetch(
+                "questions__answers",
+                queryset=models.QuestionAnswer.objects.select_related("session"),
+            ),
         ),
         id=ticket_id,
     )
     actors.attach_actors(ticket.timeline.all())
+    ticket.automation_runs = on_demand.latest_runs(ticket)
+    ticket.check_runs = on_demand.latest_check_runs(ticket)
+    ticket.latest_explanation = diff_explanations.latest_for_ticket(ticket)
     return ticket
 
 
@@ -85,6 +112,36 @@ def _ticket_and_actor(ticket_id: int, actor_session_id: str) -> tuple[models.Tic
     return ticket, actors.require_actor(actor_session_id)
 
 
+def _automation_switches(
+    payload: schemas.TicketAutomationSwitches | None,
+) -> dict[models.Automation, bool]:
+    """The switches a request named, keyed by automation; the ones left out are absent."""
+    if payload is None:
+        return {}
+    return {
+        models.Automation(key): value
+        for key, value in payload.dict(
+            exclude_unset=True, exclude={"actor_session_id"}
+        ).items()
+    }
+
+
+def _working_directory(raw: str | None) -> str:
+    """The checkout a request named, checked; blank when it named none.
+
+    A session started in a directory that is not there fails before it has read a
+    line, so a path that is not a directory on this machine is refused here, where the
+    person who typed it can still fix it. Relative paths are refused too: the server's
+    own working directory is not something the person typing can see.
+    """
+    if raw is None or not raw.strip():
+        return ""
+    path = Path(raw.strip()).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise HttpError(400, f"{raw.strip()} is not a directory on this machine.")
+    return str(path)
+
+
 @router.post("", response={201: schemas.TicketDetail})
 def create_ticket(request, payload: schemas.TicketCreate):
     actors.require_actor(payload.actor_session_id)
@@ -107,13 +164,32 @@ def import_tickets(request, payload: schemas.TicketImportIn):
     once. When Linear itself cannot be reached no URL is to blame, so the whole call
     answers 502, and the transaction takes back what earlier URLs had imported: a
     caller who sees an error can send the same list again.
+
+    ``automations`` sets the switches a ticket this call creates is born with, in the
+    same transaction, so the cron cannot brief a ticket in the gap before a person
+    reaches its page. Each switch that is off is a timeline entry by the named actor.
+    A ticket that was ``adopted`` or already ``exists`` keeps the switches it has.
+
+    ``working_directory`` is the checkout a ticket this call creates runs its sessions
+    in (see ``services.sessions.directory_for``). It must be a directory on this
+    machine, or the call answers 400 before Linear is asked. Like the switches, it is
+    for new tickets only.
     """
+    switches = _automation_switches(payload.automations)
+    actor = actors.require_actor(payload.actor_session_id) if switches else None
+    working_directory = _working_directory(payload.working_directory)
     if not settings.LINEAR_API_KEY:
         raise HttpError(400, "LINEAR_API_KEY is not set, so Linear cannot be asked.")
     client = linear.LinearClient(settings.LINEAR_API_KEY)
     try:
         with transaction.atomic():
-            return linear_import.import_urls(client, payload.urls)
+            return linear_import.import_urls(
+                client,
+                payload.urls,
+                switches=switches,
+                actor=actor,
+                working_directory=working_directory,
+            )
     except linear.LinearError as error:
         raise HttpError(502, f"Linear could not be asked: {error}")
 
@@ -250,19 +326,168 @@ def set_automations(request, ticket_id: int, payload: schemas.TicketAutomationsI
     triaged?" has an answer on the ticket itself.
     """
     ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
-    wanted = {
-        models.Automation(key): value
-        for key, value in payload.dict(
-            exclude_unset=True, exclude={"actor_session_id"}
-        ).items()
-    }
-    automations.switch(ticket, wanted, payload.actor_session_id, actor["name"])
+    automations.switch(
+        ticket, _automation_switches(payload), payload.actor_session_id, actor["name"]
+    )
     return _detail(ticket.id)
+
+
+@router.post(
+    "/{int:ticket_id}/automations/{automation}/run",
+    response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
+)
+def run_automation(request, ticket_id: int, automation: models.Automation):
+    """Run one automation on this ticket now, instead of waiting for the cron to.
+
+    202 when this call started the run, 200 when one was already going for this ticket
+    and automation and the call joined it; either way the answer is the ticket, whose
+    ``automation_runs`` shows the run in flight. The work is done by a detached worker
+    (``services.on_demand``), so a caller follows it by re-reading the ticket.
+
+    The ticket's switch for the automation is not consulted — it is for what the cron
+    does unasked. What is run, per automation:
+
+    * ``ticket_brief``: a fresh brief, replacing the one the ticket has.
+    * ``pr_triage``: a triage of each open pull request with a comment nobody answered,
+      after re-reading its comments from GitHub.
+    * ``explain_diff``: a fresh explanation of each open pull request, whether or not
+      it has an interval and whether or not its head has moved.
+
+    400, with the reason as ``detail``, when there is nothing the run could work on: a
+    brief for a ticket with no Linear issue, a triage or an explanation for a ticket
+    with no open pull request.
+
+    Like a commit range asked for by hand, this is a request to the tracker rather than
+    a fact about the work, so no actor is named and no timeline entry is written; what
+    the run decides is written by its own session, as when the cron starts it.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = on_demand.refusal(ticket, automation)
+    if reason is not None:
+        raise HttpError(400, reason)
+    _run, started = on_demand.start_or_join(ticket, automation)
+    return Status(202 if started else 200, _detail(ticket.id))
+
+
+@router.post("/{int:ticket_id}/requirements", response={201: schemas.TicketDetail})
+def add_requirement(request, ticket_id: int, payload: schemas.RequirementIn):
+    """Write down one thing this ticket's work has to satisfy.
+
+    ``kind`` is ``functional`` (what it must do) or ``non_functional`` (what it must
+    be: fast, safe, observable). A ticket write like any other: it names its actor and
+    leaves a timeline entry. The wording cannot be edited afterwards, because the
+    verdicts are about the words they were given; remove it and add it again.
+    """
+    ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
+    ticket_checks.add_requirement(
+        ticket, payload.kind, payload.text, payload.actor_session_id, actor["name"]
+    )
+    return Status(201, _detail(ticket.id))
+
+
+@router.delete(
+    "/{int:ticket_id}/requirements/{int:requirement_id}", response=schemas.TicketDetail
+)
+def remove_requirement(
+    request, ticket_id: int, requirement_id: int, actor_session_id: str
+):
+    """Take a requirement off the ticket, with every verdict on it.
+
+    ``actor_session_id`` is a query parameter here, since a DELETE carries no body.
+    The timeline entry quotes the wording that was removed.
+    """
+    requirement = get_object_or_404(
+        models.Requirement.objects.select_related("ticket"),
+        id=requirement_id,
+        ticket_id=ticket_id,
+    )
+    actor = actors.require_actor(actor_session_id)
+    ticket_checks.remove_requirement(requirement, actor_session_id, actor["name"])
+    return _detail(ticket_id)
+
+
+@router.post("/{int:ticket_id}/questions", response={201: schemas.TicketDetail})
+def add_question(request, ticket_id: int, payload: schemas.QuestionIn):
+    """Write down something somebody wants to know about this ticket.
+
+    Nothing is asked yet: ``POST /tickets/{id}/checks/questions/run`` puts every
+    question on the ticket to a session. Like a requirement, a question names its
+    actor, leaves a timeline entry, and is removed and re-added rather than edited.
+    """
+    ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
+    ticket_checks.add_question(
+        ticket, payload.text, payload.actor_session_id, actor["name"]
+    )
+    return Status(201, _detail(ticket.id))
+
+
+@router.delete(
+    "/{int:ticket_id}/questions/{int:question_id}", response=schemas.TicketDetail
+)
+def remove_question(request, ticket_id: int, question_id: int, actor_session_id: str):
+    """Take a question off the ticket, with every answer it was given."""
+    question = get_object_or_404(
+        models.Question.objects.select_related("ticket"),
+        id=question_id,
+        ticket_id=ticket_id,
+    )
+    actor = actors.require_actor(actor_session_id)
+    ticket_checks.remove_question(question, actor_session_id, actor["name"])
+    return _detail(ticket_id)
+
+
+@router.post(
+    "/{int:ticket_id}/checks/{check}/run",
+    response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
+)
+def run_check(request, ticket_id: int, check: models.TicketCheck):
+    """Start a Claude Code session that works through one of this ticket's lists.
+
+    * ``requirements``: says, for each requirement, whether the code satisfies it
+      (``satisfied``, ``partial``, ``not_satisfied`` or ``unknown``) and why.
+    * ``questions``: answers each question.
+
+    One read-only session does the whole list, in the ticket's working directory (or
+    the default checkout when it has none). Each verdict and answer is added to its
+    row's history with the session, the commit that checkout was on and when, so an
+    earlier one is never overwritten.
+
+    It runs as an automation run does (``run_automation``): 202 when this call started
+    it, 200 when one was already going and the call joined it, and the answer is the
+    ticket, whose ``check_runs`` shows the run in flight. 400, with the reason as
+    ``detail``, when the list is empty.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = on_demand.refusal(ticket, check)
+    if reason is not None:
+        raise HttpError(400, reason)
+    _run, started = on_demand.start_or_join(ticket, check)
+    return Status(202 if started else 200, _detail(ticket.id))
 
 
 @router.get("/{int:ticket_id}", response=schemas.TicketDetail)
 def get_ticket(request, ticket_id: int):
     return _detail(ticket_id)
+
+
+@router.get("/{int:ticket_id}/explanation", include_in_schema=False)
+def get_latest_explanation(request, ticket_id: int):
+    """Serve the newest diff explanation among this ticket's pull requests.
+
+    The same page ``GET /pull-requests/{id}/explanation`` serves for the PR it belongs
+    to, reached from the ticket so a person does not have to know which PR was
+    explained last. Like the brief it is a page rather than JSON, so it is kept out of
+    the OpenAPI document, and a row whose file has gone answers 404 rather than raising.
+    """
+    ticket = get_object_or_404(models.Ticket.objects.only("id"), id=ticket_id)
+    explanation = diff_explanations.latest_for_ticket(ticket)
+    if explanation is None:
+        raise HttpError(404, "no explanation for this ticket")
+    try:
+        html = Path(explanation.html_path).read_bytes()
+    except OSError:
+        raise HttpError(404, "no explanation for this ticket")
+    return HttpResponse(html, content_type="text/html; charset=utf-8")
 
 
 @router.get("/{int:ticket_id}/brief", include_in_schema=False)

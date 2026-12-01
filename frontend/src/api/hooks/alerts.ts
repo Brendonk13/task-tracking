@@ -17,35 +17,74 @@ export function useAlertsSummary() {
 
 export type Alert = components["schemas"]["Alert"]
 
-export const alertsQueryKey = ["alerts", "list"] as const
+/** Prefix shared by both lists (visible and hidden), so one invalidation refreshes both. */
+export const alertsListQueryKey = ["alerts", "list"] as const
 
-export function useAlerts() {
+export function alertsQueryKey(hidden: boolean) {
+  return [...alertsListQueryKey, { hidden }] as const
+}
+
+/**
+ * The visible alerts (viewed or not), or with `hidden` the hidden log. The backend does the
+ * filtering and the newest-first sort.
+ */
+export function useAlerts(hidden = false) {
   return useQuery({
-    queryKey: alertsQueryKey,
+    queryKey: alertsQueryKey(hidden),
     queryFn: async (): Promise<Alert[]> => {
-      return unwrap(await api.GET("/api/alerts"), "Failed to load alerts")
+      return unwrap(
+        await api.GET("/api/alerts", { params: { query: { hidden } } }),
+        "Failed to load alerts",
+      )
     },
   })
 }
 
-/**
- * Dismisses one alert. The backend hides dismissed alerts, so the list is refetched
- * rather than filtered here; the summary follows so the sidebar badge stays honest.
- */
-export function useDismissAlert() {
+function useInvalidateAlerts() {
   const queryClient = useQueryClient()
+  return () => {
+    void queryClient.invalidateQueries({ queryKey: alertsListQueryKey })
+    void queryClient.invalidateQueries({ queryKey: alertsSummaryQueryKey })
+  }
+}
+
+/**
+ * Hides one alert: it moves from the main list to the hidden log. Both lists are refetched
+ * rather than patched here; the summary follows, since hiding also counts as viewing.
+ */
+export function useHideAlert() {
+  const invalidate = useInvalidateAlerts()
   return useMutation({
     mutationFn: async (alertId: number): Promise<Alert> => {
       return unwrap(
-        await api.POST("/api/alerts/{alert_id}/dismiss", {
+        await api.POST("/api/alerts/{alert_id}/hide", {
           params: { path: { alert_id: alertId } },
         }),
-        "Failed to dismiss alert",
+        "Failed to hide alert",
       )
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: alertsQueryKey })
-      void queryClient.invalidateQueries({ queryKey: alertsSummaryQueryKey })
+    onSuccess: invalidate,
+  })
+}
+
+export type ViewAllAlerts = components["schemas"]["ViewAllAlerts"]
+
+/**
+ * Marks every unviewed alert up to `upToId`, the newest one on screen, as viewed. The
+ * alerts stay listed; only the badge clears. An alert a cron raised after the page loaded
+ * has a higher id, so it stays unviewed until someone sees it.
+ */
+export function useViewAllAlerts() {
+  const invalidate = useInvalidateAlerts()
+  return useMutation({
+    mutationFn: async (upToId: number): Promise<ViewAllAlerts> => {
+      return unwrap(
+        await api.POST("/api/alerts/view-all", {
+          params: { query: { up_to_id: upToId } },
+        }),
+        "Failed to mark alerts viewed",
+      )
     },
+    onSuccess: invalidate,
   })
 }

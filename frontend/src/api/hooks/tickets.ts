@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, unwrap } from "@/api/client"
+import { api, errorDetail, unwrap } from "@/api/client"
 import type { components, paths } from "@/api/schema.d.ts"
+import { alertsListQueryKey, alertsSummaryQueryKey } from "@/api/hooks/alerts"
 import { statusesQueryKey } from "@/api/hooks/statuses"
 
 export type TicketsSummary = components["schemas"]["TicketsSummary"]
@@ -38,6 +39,24 @@ export type TimelineEntry = components["schemas"]["TimelineEntry"]
 
 export const ticketDetailQueryKey = (id: number) => ["tickets", "detail", id] as const
 
+/** How often a ticket is re-read while one of its on-demand runs is in flight. */
+const AUTOMATION_RUN_POLL_MS = 5000
+
+/**
+ * Whether anything a person ran on this ticket by hand is still running: an automation, or a
+ * requirements or questions check, which go through the same on-demand machinery.
+ */
+export function hasAutomationRunInFlight(ticket: TicketDetail | undefined): boolean {
+  if (ticket === undefined) return false
+  return [...Object.values(ticket.automation_runs), ...Object.values(ticket.check_runs)].some(
+    (run) => run?.status === "running",
+  )
+}
+
+/**
+ * One ticket. A detached worker finishes an on-demand run on its own, so while one is running
+ * the ticket is polled; once none is, there is nothing to wait for and it stops.
+ */
 export function useTicket(id: number) {
   return useQuery({
     queryKey: ticketDetailQueryKey(id),
@@ -46,6 +65,8 @@ export function useTicket(id: number) {
         params: { path: { ticket_id: id } },
       }), "Failed to load ticket")
     },
+    refetchInterval: (query) =>
+      hasAutomationRunInFlight(query.state.data) ? AUTOMATION_RUN_POLL_MS : false,
   })
 }
 
@@ -130,4 +151,160 @@ export function useSetTicketAutomations(id: number) {
         body: { ...changes, actor_session_id: HUMAN } satisfies TicketAutomationsIn,
       }),
   )
+}
+
+export type AutomationRun = components["schemas"]["AutomationRun"]
+
+/**
+ * Runs one automation on a ticket now, whatever its switch says. The backend answers with the
+ * ticket, whose `automation_runs` already shows the run in flight (or the one that was already
+ * going, which a second press joins), so the page reads "Running…" at once and `useTicket`
+ * starts polling. A run that cannot be made — no Linear issue to brief, no open pull request —
+ * rejects with the backend's own sentence.
+ */
+export function useRunTicketAutomation(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (automation: keyof TicketAutomations): Promise<TicketDetail> => {
+      const response = await api.POST("/api/tickets/{ticket_id}/automations/{automation}/run", {
+        params: { path: { ticket_id: id, automation } },
+      })
+      return unwrap(response, errorDetail(response.error) ?? "Could not start the run.")
+    },
+    onSuccess: (detail) => {
+      queryClient.setQueryData(ticketDetailQueryKey(id), detail)
+    },
+  })
+}
+
+export type Requirement = components["schemas"]["Requirement"]
+export type RequirementKind = components["schemas"]["RequirementKind"]
+export type RequirementVerdict = components["schemas"]["RequirementVerdict"]
+export type RequirementCheck = components["schemas"]["RequirementCheck"]
+export type RequirementIn = components["schemas"]["RequirementIn"]
+export type Question = components["schemas"]["Question"]
+export type QuestionAnswer = components["schemas"]["QuestionAnswer"]
+export type QuestionIn = components["schemas"]["QuestionIn"]
+export type TicketCheck = components["schemas"]["TicketCheck"]
+
+/**
+ * There is no edit: a verdict is about the exact words it was given, so new wording is a
+ * removal and an addition, and the old verdicts go with the old words.
+ */
+export function useAddRequirement(id: number) {
+  return useTicketMutation(
+    id,
+    (vars: { kind: RequirementKind; text: string }) =>
+      api.POST("/api/tickets/{ticket_id}/requirements", {
+        params: { path: { ticket_id: id } },
+        body: { ...vars, actor_session_id: HUMAN } satisfies RequirementIn,
+      }),
+  )
+}
+
+/** A DELETE carries no body, so the actor goes in the query string. */
+export function useRemoveRequirement(id: number) {
+  return useTicketMutation(
+    id,
+    (requirementId: number) =>
+      api.DELETE("/api/tickets/{ticket_id}/requirements/{requirement_id}", {
+        params: {
+          path: { ticket_id: id, requirement_id: requirementId },
+          query: { actor_session_id: HUMAN },
+        },
+      }),
+  )
+}
+
+export function useAddQuestion(id: number) {
+  return useTicketMutation(
+    id,
+    (text: string) =>
+      api.POST("/api/tickets/{ticket_id}/questions", {
+        params: { path: { ticket_id: id } },
+        body: { text, actor_session_id: HUMAN } satisfies QuestionIn,
+      }),
+  )
+}
+
+export function useRemoveQuestion(id: number) {
+  return useTicketMutation(
+    id,
+    (questionId: number) =>
+      api.DELETE("/api/tickets/{ticket_id}/questions/{question_id}", {
+        params: {
+          path: { ticket_id: id, question_id: questionId },
+          query: { actor_session_id: HUMAN },
+        },
+      }),
+  )
+}
+
+/**
+ * Starts the session that works through one of the ticket's lists: says whether each
+ * requirement is satisfied, or answers each question. It behaves as `useRunTicketAutomation`
+ * does — the answer is the ticket with `check_runs` showing the run in flight (or the one
+ * already going, which a second press joins) — and a list with nothing on it rejects with the
+ * backend's own sentence.
+ */
+export function useRunTicketCheck(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (check: TicketCheck): Promise<TicketDetail> => {
+      const response = await api.POST("/api/tickets/{ticket_id}/checks/{check}/run", {
+        params: { path: { ticket_id: id, check } },
+      })
+      return unwrap(response, errorDetail(response.error) ?? "Could not start the run.")
+    },
+    onSuccess: (detail) => {
+      queryClient.setQueryData(ticketDetailQueryKey(id), detail)
+    },
+  })
+}
+
+export type TicketImportIn = components["schemas"]["TicketImportIn"]
+export type TicketImportResult = components["schemas"]["TicketImportResult"]
+
+/**
+ * Imports one Linear issue by URL, born with the given automation switches. The switches go
+ * in the same request as the import, not in a PATCH afterwards, so the cron never sees the
+ * new ticket with a switch on that the person had unticked.
+ *
+ * `workingDirectory` is where the new ticket's sessions run; left out (or blank) the backend
+ * uses its default checkout. Like the switches, it only applies to a ticket this call makes.
+ *
+ * The answer is the one result for that URL; `outcome` says whether a ticket was made, and a
+ * URL the backend could not use is an answer (`invalid_url`, `not_found`), not an error. Only
+ * a refused request rejects, with the backend's own sentence when it sent one.
+ */
+export function useImportTicket() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (vars: {
+      url: string
+      automations: TicketAutomations
+      workingDirectory?: string
+    }): Promise<TicketImportResult> => {
+      const fallback = "Could not import the ticket."
+      const response = await api.POST("/api/tickets/import", {
+        body: {
+          urls: [vars.url],
+          automations: vars.automations,
+          // No key at all rather than "": the request reads as the backend default, plainly.
+          ...(vars.workingDirectory ? { working_directory: vars.workingDirectory } : {}),
+          actor_session_id: HUMAN,
+        } satisfies TicketImportIn,
+      })
+      const [result] = unwrap(response, errorDetail(response.error) ?? fallback)
+      if (result === undefined) throw new Error(fallback)
+      return result
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ticketsListQueryKey })
+      void queryClient.invalidateQueries({ queryKey: ticketsSummaryQueryKey })
+      // A new ticket raises a `new_ticket` alert, so the alerts page and its badge moved too.
+      void queryClient.invalidateQueries({ queryKey: alertsListQueryKey })
+      void queryClient.invalidateQueries({ queryKey: alertsSummaryQueryKey })
+    },
+  })
 }

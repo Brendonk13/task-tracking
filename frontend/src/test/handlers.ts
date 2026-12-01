@@ -14,6 +14,9 @@ type StatusChangeIn = components["schemas"]["StatusChangeIn"]
 type NeedsHumanEyesIn = components["schemas"]["NeedsHumanEyesIn"]
 type TicketAutomations = components["schemas"]["TicketAutomations"]
 type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]
+type AutomationRun = components["schemas"]["AutomationRun"]
+type TicketImportIn = components["schemas"]["TicketImportIn"]
+type TicketImportResult = components["schemas"]["TicketImportResult"]
 type Task = components["schemas"]["Task"]
 type TaskDetail = components["schemas"]["TaskDetail"]
 type TaskHistoryEntry = components["schemas"]["TaskHistoryEntry"]
@@ -27,6 +30,14 @@ type ExplainDiffIn = components["schemas"]["ExplainDiffIn"]
 type PullRequestCommitItem = components["schemas"]["PullRequestCommitItem"]
 type CommitRangeExplanation = components["schemas"]["CommitRangeExplanation"]
 type CommitRangeExplanationIn = components["schemas"]["CommitRangeExplanationIn"]
+type Worktrees = components["schemas"]["Worktrees"]
+type Requirement = components["schemas"]["Requirement"]
+type RequirementCheck = components["schemas"]["RequirementCheck"]
+type RequirementIn = components["schemas"]["RequirementIn"]
+type Question = components["schemas"]["Question"]
+type QuestionAnswer = components["schemas"]["QuestionAnswer"]
+type QuestionIn = components["schemas"]["QuestionIn"]
+type TicketCheck = components["schemas"]["TicketCheck"]
 
 /** The ten built-in statuses, in the canonical order `GET /api/statuses` returns them. */
 export const BUILT_IN_STATUSES: StatusItem[] = [
@@ -133,7 +144,7 @@ export function makeTaskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail 
 
 /**
  * Builds a `TicketDetail` on top of `makeTicket` defaults, with an empty description,
- * timeline and task list, and no parent or sub-tickets.
+ * timeline and task list, no requirements or questions, and no parent or sub-tickets.
  */
 export function makeTicketDetail(overrides: Partial<TicketDetail> = {}): TicketDetail {
   const {
@@ -144,17 +155,120 @@ export function makeTicketDetail(overrides: Partial<TicketDetail> = {}): TicketD
     tasks = [],
     brief = null,
     pull_requests = [],
+    working_directory = "",
+    automation_runs = { ticket_brief: null, pr_triage: null, explain_diff: null },
+    latest_explanation = null,
+    requirements = [],
+    questions = [],
+    check_runs = { requirements: null, questions: null },
     ...listOverrides
   } = overrides
   return {
     ...makeTicket(listOverrides),
     description,
+    working_directory,
     timeline,
     parent,
     children,
     tasks,
     brief,
     pull_requests,
+    automation_runs,
+    latest_explanation,
+    requirements,
+    questions,
+    check_runs,
+  }
+}
+
+let nextRequirementId = 1
+
+/**
+ * Builds a `Requirement`; ids auto-increment per test file. Defaults to a functional
+ * requirement nobody has checked yet (no `checks`).
+ */
+export function makeRequirement(overrides: Partial<Requirement> = {}): Requirement {
+  const id = overrides.id ?? nextRequirementId++
+  return {
+    id,
+    kind: "functional",
+    text: `Requirement ${id}`,
+    created_at: "2026-09-12T10:00:00Z",
+    checks: [],
+    ...overrides,
+  }
+}
+
+let nextRequirementCheckId = 1
+
+/**
+ * Builds a `RequirementCheck`; ids auto-increment per test file. Defaults to a satisfied
+ * verdict reached by the session `calm-heron` in `/home/dev/app` at a known commit.
+ */
+export function makeRequirementCheck(overrides: Partial<RequirementCheck> = {}): RequirementCheck {
+  const id = overrides.id ?? nextRequirementCheckId++
+  return {
+    id,
+    verdict: "satisfied",
+    evidence: `Evidence ${id}`,
+    commit_sha: "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+    checked_at: "2026-09-13T12:00:00Z",
+    session: { session_id: "sess-check-1", name: "calm-heron", directory: "/home/dev/app" },
+    ...overrides,
+  }
+}
+
+let nextQuestionId = 1
+
+/** Builds a `Question`; ids auto-increment per test file. Defaults to one never asked. */
+export function makeQuestion(overrides: Partial<Question> = {}): Question {
+  const id = overrides.id ?? nextQuestionId++
+  return {
+    id,
+    text: `Question ${id}?`,
+    created_at: "2026-09-12T10:00:00Z",
+    answers: [],
+    ...overrides,
+  }
+}
+
+let nextQuestionAnswerId = 1
+
+/**
+ * Builds a `QuestionAnswer`; ids auto-increment per test file. Defaults to an answer from the
+ * session `calm-heron` in `/home/dev/app` at a known commit.
+ */
+export function makeQuestionAnswer(overrides: Partial<QuestionAnswer> = {}): QuestionAnswer {
+  const id = overrides.id ?? nextQuestionAnswerId++
+  return {
+    id,
+    answer: `Answer ${id}`,
+    commit_sha: "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+    asked_at: "2026-09-13T12:00:00Z",
+    session: { session_id: "sess-ask-1", name: "calm-heron", directory: "/home/dev/app" },
+    ...overrides,
+  }
+}
+
+let nextAutomationRunId = 1
+
+/**
+ * Builds an `AutomationRun`; ids auto-increment per test file. Defaults to a run still in
+ * flight that has not started a session yet — a test about one that ended overrides
+ * `status`, `finished_at` and what it reports, and one about its sessions sets `sessions`.
+ */
+export function makeAutomationRun(overrides: Partial<AutomationRun> = {}): AutomationRun {
+  const id = overrides.id ?? nextAutomationRunId++
+  return {
+    id,
+    status: "running",
+    summary: "",
+    error: "",
+    problems: [],
+    sessions: [],
+    started_at: "2026-09-13T12:00:00Z",
+    finished_at: null,
+    ...overrides,
   }
 }
 
@@ -177,9 +291,24 @@ export const HUMAN_ACTOR: Actor = { session_id: "human", name: "human", director
  *
  * Usage: `const ticket = statefulTicketDetail(detail); server.use(...ticket.handlers)`.
  */
-export function statefulTicketDetail(initial: TicketDetail) {
+export function statefulTicketDetail(
+  initial: TicketDetail,
+  {
+    refuseRun = () => undefined,
+  }: {
+    /** A reason to answer `POST .../automations/:automation/run` with a 400 instead of a run. */
+    refuseRun?: (automation: keyof TicketAutomations) => string | undefined
+  } = {},
+) {
   let detail = initial
   let clock = 0
+  const runRequests: (keyof TicketAutomations)[] = []
+  const checkRunRequests: TicketCheck[] = []
+  const requirementRequests: RequirementIn[] = []
+  const questionRequests: QuestionIn[] = []
+  const requirementRemovals: { requirementId: number; actor: string | null }[] = []
+  const questionRemovals: { questionId: number; actor: string | null }[] = []
+  let nextListId = Math.max(0, ...initial.requirements.map((r) => r.id), ...initial.questions.map((q) => q.id)) + 1
   const commentRequests: CommentIn[] = []
   const statusRequests: StatusChangeIn[] = []
   const flagRequests: NeedsHumanEyesIn[] = []
@@ -233,6 +362,16 @@ export function statefulTicketDetail(initial: TicketDetail) {
     }))
   }
   const taskDetail = (task: Task): TaskDetail => ({ ...task, history: taskHistory.get(task.id) ?? [] })
+  /** The detail with a human `field_change` entry, the one every list add or removal leaves. */
+  const withListEntry = (body: string): TicketDetail => {
+    const entry = makeTimelineEntry({
+      kind: "field_change",
+      actor: HUMAN_ACTOR,
+      body,
+      created_at: nextCreatedAt(),
+    })
+    return { ...detail, timeline: [...detail.timeline, entry], updated_at: entry.created_at }
+  }
 
   const handlers = [
     http.get(`/api/tickets/${initial.id}`, () => HttpResponse.json(detail)),
@@ -337,10 +476,183 @@ export function statefulTicketDetail(initial: TicketDetail) {
       }
       return HttpResponse.json(detail)
     }),
+    http.post(`/api/tickets/${initial.id}/automations/:automation/run`, ({ params }) => {
+      const automation = params.automation as keyof TicketAutomations
+      runRequests.push(automation)
+      const refused = refuseRun(automation)
+      if (refused !== undefined) return HttpResponse.json({ detail: refused }, { status: 400 })
+      // A run already going is joined with 200; otherwise one is started and answered 202,
+      // with no sessions yet — the worker creates those after the answer (`startRunSession`).
+      if (detail.automation_runs[automation]?.status === "running") {
+        return HttpResponse.json(detail)
+      }
+      detail = {
+        ...detail,
+        automation_runs: {
+          ...detail.automation_runs,
+          [automation]: makeAutomationRun({ started_at: nextCreatedAt() }),
+        },
+      }
+      return HttpResponse.json(detail, { status: 202 })
+    }),
+    http.post(`/api/tickets/${initial.id}/requirements`, async ({ request }) => {
+      const body = (await request.json()) as RequirementIn
+      requirementRequests.push(body)
+      const requirement = makeRequirement({
+        id: nextListId++,
+        kind: body.kind,
+        text: body.text,
+        created_at: nextCreatedAt(),
+      })
+      const kindLabel = body.kind === "functional" ? "functional" : "non-functional"
+      detail = {
+        ...withListEntry(`human added a ${kindLabel} requirement: ${body.text}`),
+        requirements: [...detail.requirements, requirement],
+      }
+      return HttpResponse.json(detail, { status: 201 })
+    }),
+    http.delete(`/api/tickets/${initial.id}/requirements/:requirementId`, ({ params, request }) => {
+      const requirementId = Number(params.requirementId)
+      const actor = new URL(request.url).searchParams.get("actor_session_id")
+      requirementRemovals.push({ requirementId, actor })
+      // The actor is a required query parameter; the backend answers 422 without it.
+      if (actor === null) return HttpResponse.json({ detail: "actor_session_id" }, { status: 422 })
+      const requirement = detail.requirements.find((r) => r.id === requirementId)
+      if (requirement === undefined) {
+        return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+      }
+      const kindLabel = requirement.kind === "functional" ? "functional" : "non-functional"
+      detail = {
+        ...withListEntry(`human removed a ${kindLabel} requirement: ${requirement.text}`),
+        requirements: detail.requirements.filter((r) => r.id !== requirementId),
+      }
+      return HttpResponse.json(detail)
+    }),
+    http.post(`/api/tickets/${initial.id}/questions`, async ({ request }) => {
+      const body = (await request.json()) as QuestionIn
+      questionRequests.push(body)
+      const question = makeQuestion({ id: nextListId++, text: body.text, created_at: nextCreatedAt() })
+      detail = {
+        ...withListEntry(`human added a question: ${body.text}`),
+        questions: [...detail.questions, question],
+      }
+      return HttpResponse.json(detail, { status: 201 })
+    }),
+    http.delete(`/api/tickets/${initial.id}/questions/:questionId`, ({ params, request }) => {
+      const questionId = Number(params.questionId)
+      const actor = new URL(request.url).searchParams.get("actor_session_id")
+      questionRemovals.push({ questionId, actor })
+      if (actor === null) return HttpResponse.json({ detail: "actor_session_id" }, { status: 422 })
+      const question = detail.questions.find((q) => q.id === questionId)
+      if (question === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+      detail = {
+        ...withListEntry(`human removed a question: ${question.text}`),
+        questions: detail.questions.filter((q) => q.id !== questionId),
+      }
+      return HttpResponse.json(detail)
+    }),
+    http.post(`/api/tickets/${initial.id}/checks/:check/run`, ({ params }) => {
+      const check = params.check as TicketCheck
+      checkRunRequests.push(check)
+      // Refused before anything is recorded, in the backend's words, when the list is empty.
+      if (check === "requirements" && detail.requirements.length === 0) {
+        return HttpResponse.json(
+          { detail: "This ticket has no requirements to check." },
+          { status: 400 },
+        )
+      }
+      if (check === "questions" && detail.questions.length === 0) {
+        return HttpResponse.json({ detail: "This ticket has no questions to ask." }, { status: 400 })
+      }
+      // Joined with 200 when one is already going, else started and answered 202 — as a run.
+      if (detail.check_runs[check]?.status === "running") return HttpResponse.json(detail)
+      detail = {
+        ...detail,
+        check_runs: { ...detail.check_runs, [check]: makeAutomationRun({ started_at: nextCreatedAt() }) },
+      }
+      return HttpResponse.json(detail, { status: 202 })
+    }),
   ]
 
   return {
     handlers,
+    /** The automation named by every `POST .../automations/:automation/run` seen, in order. */
+    runRequests,
+    /**
+     * Plays the detached worker starting a Claude Code session for the run of `automation`
+     * that is in flight: the session is added to the run's `sessions`, so the next poll sees it.
+     */
+    startRunSession(automation: keyof TicketAutomations, session: Actor) {
+      const run = detail.automation_runs[automation]
+      if (run === null) throw new Error(`no ${automation} run to start a session for`)
+      detail = {
+        ...detail,
+        automation_runs: {
+          ...detail.automation_runs,
+          [automation]: { ...run, sessions: [...run.sessions, session] },
+        },
+      }
+    },
+    /**
+     * Plays the detached worker: ends the run in flight for `automation` as `finished` (or as
+     * the `patch` says), and applies `ticketPatch` to the ticket — what the run produced — so
+     * the next poll sees both.
+     */
+    finishRun(
+      automation: keyof TicketAutomations,
+      patch: Partial<AutomationRun> = {},
+      ticketPatch: Partial<TicketDetail> = {},
+    ) {
+      const run = detail.automation_runs[automation]
+      if (run === null) throw new Error(`no ${automation} run to finish`)
+      detail = {
+        ...detail,
+        ...ticketPatch,
+        automation_runs: {
+          ...detail.automation_runs,
+          [automation]: { ...run, status: "finished", finished_at: nextCreatedAt(), ...patch },
+        },
+      }
+    },
+    /** The list named by every `POST .../checks/:check/run` seen, in order. */
+    checkRunRequests,
+    /** Parsed bodies of every `POST .../requirements` seen, in order. */
+    requirementRequests,
+    /** Every `DELETE .../requirements/:id` seen, in order, with its `actor_session_id`. */
+    requirementRemovals,
+    /** Parsed bodies of every `POST .../questions` seen, in order. */
+    questionRequests,
+    /** Every `DELETE .../questions/:id` seen, in order, with its `actor_session_id`. */
+    questionRemovals,
+    /** Plays the worker starting the session for the `check` run in flight, as `startRunSession`. */
+    startCheckSession(check: TicketCheck, session: Actor) {
+      const run = detail.check_runs[check]
+      if (run === null) throw new Error(`no ${check} run to start a session for`)
+      detail = {
+        ...detail,
+        check_runs: { ...detail.check_runs, [check]: { ...run, sessions: [...run.sessions, session] } },
+      }
+    },
+    /**
+     * Plays the worker ending the `check` run in flight, as `finishRun` does: `patch` says how it
+     * ended, and `ticketPatch` is what it wrote (the verdicts or answers).
+     */
+    finishCheck(
+      check: TicketCheck,
+      patch: Partial<AutomationRun> = {},
+      ticketPatch: Partial<TicketDetail> = {},
+    ) {
+      const run = detail.check_runs[check]
+      if (run === null) throw new Error(`no ${check} run to finish`)
+      detail = {
+        ...detail,
+        ...ticketPatch,
+        check_runs: {
+          ...detail.check_runs,
+          [check]: { ...run, status: "finished", finished_at: nextCreatedAt(), ...patch },
+        },
+      }
+    },
     /** Parsed bodies of every `POST .../comments` seen, in order. */
     commentRequests,
     /** Parsed bodies of every `POST .../status` seen, in order. */
@@ -419,7 +731,8 @@ export function makeAlert(overrides: Partial<Alert> = {}): Alert {
     session: null,
     pull_request: null,
     cron_run_id: null,
-    dismissed_at: null,
+    viewed_at: null,
+    hidden_at: null,
     created_at: "2026-09-12T10:00:00Z",
     ...overrides,
   }
@@ -427,43 +740,63 @@ export function makeAlert(overrides: Partial<Alert> = {}): Alert {
 
 /**
  * MSW handler for `GET /api/alerts` returning the given rows verbatim, in the given order.
- * The server already sorts (newest first) and already hides dismissed alerts, so the page
- * must neither re-sort nor re-filter.
+ * The server already sorts (newest first) and already splits visible from hidden, so the
+ * page must neither re-sort nor re-filter.
  */
 export function alertsHandler(rows: Alert[]) {
   return http.get("/api/alerts", () => HttpResponse.json(rows))
 }
 
 /**
- * Stateful handlers for the alerts page: `GET /api/alerts` plus
- * `POST /api/alerts/:id/dismiss`. Dismissing records the alert id and drops that alert from
- * what later GETs return, the way the real backend hides dismissed alerts (C5.6). So the page
- * may either use the mutation response or invalidate and refetch — both see the alert gone.
+ * Stateful handlers for the alerts page: `GET /api/alerts` (honouring `?hidden=`),
+ * `POST /api/alerts/:id/hide` and `POST /api/alerts/view-all`, behaving the way the real
+ * backend does: hiding moves an alert to the hidden list and marks it viewed; viewing all
+ * stamps `viewed_at` and leaves every alert listed. So the page may either use the
+ * mutation response or invalidate and refetch — both see the same state.
  *
  * Usage: `const alerts = statefulAlerts([a, b]); server.use(...alerts.handlers)`.
  */
 export function statefulAlerts(initial: Alert[]) {
   let rows = initial
-  const dismissRequests: number[] = []
+  const hideRequests: number[] = []
+  const viewAllRequests: (number | null)[] = []
+  const NOW = "2026-09-13T12:00:00Z"
 
   const handlers = [
-    http.get("/api/alerts", () => HttpResponse.json(rows)),
-    http.post("/api/alerts/:id/dismiss", ({ params }) => {
+    http.get("/api/alerts", ({ request }) => {
+      const hidden = new URL(request.url).searchParams.get("hidden") === "true"
+      return HttpResponse.json(rows.filter((a) => (a.hidden_at !== null) === hidden))
+    }),
+    http.post("/api/alerts/view-all", ({ request }) => {
+      const raw = new URL(request.url).searchParams.get("up_to_id")
+      const upToId = raw === null ? null : Number(raw)
+      viewAllRequests.push(upToId)
+      let viewed_count = 0
+      rows = rows.map((a) => {
+        if (a.viewed_at !== null || (upToId !== null && a.id > upToId)) return a
+        viewed_count++
+        return { ...a, viewed_at: NOW }
+      })
+      return HttpResponse.json({ viewed_count })
+    }),
+    http.post("/api/alerts/:id/hide", ({ params }) => {
       const id = Number(params.id)
-      dismissRequests.push(id)
+      hideRequests.push(id)
       const alert = rows.find((a) => a.id === id)
       if (alert === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
-      const dismissed = { ...alert, dismissed_at: "2026-09-13T12:00:00Z" }
-      rows = rows.filter((a) => a.id !== id)
-      return HttpResponse.json(dismissed)
+      const hidden = { ...alert, viewed_at: alert.viewed_at ?? NOW, hidden_at: alert.hidden_at ?? NOW }
+      rows = rows.map((a) => (a.id === id ? hidden : a))
+      return HttpResponse.json(hidden)
     }),
   ]
 
   return {
     handlers,
-    /** The id of every `POST /api/alerts/:id/dismiss` seen, in order. */
-    dismissRequests,
-    /** The rows the "server" would return now. */
+    /** The id of every `POST /api/alerts/:id/hide` seen, in order. */
+    hideRequests,
+    /** The `up_to_id` of every `POST /api/alerts/view-all` seen (null when omitted). */
+    viewAllRequests,
+    /** Every row the "server" holds now, hidden or not. */
     current: () => rows,
   }
 }
@@ -482,6 +815,8 @@ export function makeCronRun(overrides: Partial<CronRun> = {}): CronRun {
     status: "finished",
     trigger: "api",
     kind: "pass",
+    ticket_id: null,
+    automation: null,
     summary: "",
     error: "",
     pid: null,
@@ -689,9 +1024,9 @@ export function cronsSummaryHandler(summary: CronsSummary | (() => CronsSummary)
 }
 
 /** MSW handler for `GET /api/alerts/summary` returning the given badge count. */
-export function alertsSummaryHandler(undismissed_count: number) {
+export function alertsSummaryHandler(unviewed_count: number) {
   return http.get("/api/alerts/summary", () => {
-    const body: AlertsSummary = { undismissed_count }
+    const body: AlertsSummary = { unviewed_count }
     return HttpResponse.json(body)
   })
 }
@@ -727,6 +1062,75 @@ export function filterTickets(rows: TicketListItem[]) {
       return true
     })
   }
+}
+
+/** What `statefulTicketImport` answers one request with: a result per URL, or a refusal. */
+export type TicketImportAnswer =
+  | Pick<TicketImportResult, "outcome" | "ticket_id" | "message">
+  | { status: number; detail: string }
+
+/**
+ * Stateful handler for `POST /api/tickets/import`. Each request's parsed body is recorded, then
+ * `answer` (fixed, or a function of the body — which may also change what the test's other
+ * handlers return, the way a real import adds a row to the list) decides the reply: an outcome
+ * becomes one `TicketImportResult` per URL sent, and a `{status, detail}` becomes that error
+ * response, the way the backend refuses with 400 (no API key) or 502 (Linear unreachable).
+ *
+ * Usage: `const imports = statefulTicketImport({ outcome: "imported", ticket_id: 9 });
+ * server.use(...imports.handlers)`.
+ */
+export function statefulTicketImport(
+  answer: TicketImportAnswer | ((body: TicketImportIn) => TicketImportAnswer),
+) {
+  const requests: TicketImportIn[] = []
+
+  const handlers = [
+    http.post("/api/tickets/import", async ({ request }) => {
+      const body = (await request.json()) as TicketImportIn
+      requests.push(body)
+      const answered = typeof answer === "function" ? answer(body) : answer
+      if ("status" in answered) {
+        return HttpResponse.json({ detail: answered.detail }, { status: answered.status })
+      }
+      const results: TicketImportResult[] = body.urls.map((url) => ({
+        url,
+        outcome: answered.outcome,
+        ticket_id: answered.ticket_id ?? null,
+        message: answered.message ?? null,
+      }))
+      return HttpResponse.json(results)
+    }),
+  ]
+
+  return {
+    handlers,
+    /** Parsed bodies of every `POST /api/tickets/import` seen, in order. */
+    requests,
+  }
+}
+
+/** Where the import form starts when nothing else is said: the numbered worktree `0_main`. */
+export const DEFAULT_WORKTREE_DIRECTORY = "/home/dev/worktrees/0_main"
+
+/** Two worktrees, the default first, the way `GET /api/worktrees` sorts them. */
+export const WORKTREES: Worktrees = {
+  default_directory: DEFAULT_WORKTREE_DIRECTORY,
+  worktrees: [
+    { name: "0_main", path: DEFAULT_WORKTREE_DIRECTORY, branch: "main" },
+    { name: "1_lint", path: "/home/dev/worktrees/1_lint", branch: null },
+  ],
+}
+
+/**
+ * MSW handler for `GET /api/worktrees`; defaults to `WORKTREES`. Pass `{status, detail}` to
+ * answer with that error instead, the way the backend fails when the worktrees cannot be read.
+ */
+export function worktreesHandler(body: Worktrees | { status: number; detail: string } = WORKTREES) {
+  return http.get("/api/worktrees", () =>
+    "status" in body
+      ? HttpResponse.json({ detail: body.detail }, { status: body.status })
+      : HttpResponse.json(body),
+  )
 }
 
 /** MSW handler for `GET /api/statuses`; defaults to the ten built-ins. */

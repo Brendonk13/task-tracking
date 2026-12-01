@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ExternalLink, TriangleAlert } from "lucide-react"
 import { Link, useParams } from "react-router-dom"
 import { useStatuses } from "@/api/hooks/statuses"
@@ -15,6 +15,8 @@ import { PullRequestList } from "@/components/tickets/PullRequestList"
 import { TaskList } from "@/components/tickets/TaskList"
 import { TicketAutomations } from "@/components/tickets/TicketAutomations"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
+import { TicketQuestions } from "@/components/tickets/TicketQuestions"
+import { TicketRequirements } from "@/components/tickets/TicketRequirements"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -250,6 +252,18 @@ export function TicketDetailPage() {
   const ticketId = Number(id)
   const { data: ticket, isPending, isError } = useTicket(ticketId)
 
+  // Name the browser tab after the ticket (e.g. "CON-2978") so open tickets are
+  // easy to tell apart; fall back to the title for tickets not from Linear.
+  const tabTitle = ticket?.linear_identifier ?? ticket?.title
+  useEffect(() => {
+    if (tabTitle === undefined) return
+    const previous = document.title
+    document.title = tabTitle
+    return () => {
+      document.title = previous
+    }
+  }, [tabTitle])
+
   if (isPending) return <p className="text-sm text-muted-foreground">Loading ticket…</p>
   if (isError) {
     return (
@@ -318,12 +332,23 @@ export function TicketDetailPage() {
             </Badge>
           ))}
         </div>
+        {/* Blank means the backend's default checkout, which is not worth a line. */}
+        {ticket.working_directory.trim() !== "" && (
+          <p className="text-xs text-muted-foreground">
+            Working directory{" "}
+            <code className="font-mono text-foreground break-all">{ticket.working_directory}</code>
+          </p>
+        )}
         {ticket.description !== "" && (
           <p className="text-sm text-foreground/90 whitespace-pre-wrap">{ticket.description}</p>
         )}
       </header>
 
       {ticket.children.length > 0 && <SubTickets items={ticket.children} />}
+
+      <TicketRequirements ticket={ticket} />
+
+      <TicketQuestions ticket={ticket} />
 
       <TaskList ticket={ticket} />
 

@@ -1,11 +1,12 @@
 """The cron: one run over the work this app watches, recorded as a ``CronRun``.
 
-A run is one of two kinds (``CronRunKind``). A ``pass`` is the fifteen-minute sweep:
+A run is one of three kinds (``CronRunKind``). A ``pass`` is the fifteen-minute sweep:
 import tickets, brief them, import pull requests, triage their comments. An
 ``explain_diffs`` run is the minute-by-minute check of the PRs someone asked to have
-explained. Both are the same machinery — a row, a detached worker, steps checked
-against their config and isolated from each other — and differ only in which steps
-they run.
+explained. An ``on_demand`` run is one of those automations done for one ticket because
+a person asked (``services.on_demand``). All are the same machinery — a row, a detached
+worker, steps checked against their config and isolated from each other — and differ
+only in which steps they run.
 
 The command and the API are both thin wrappers over ``start_run`` and ``execute``, so
 a run behaves the same however it was triggered.
@@ -24,6 +25,7 @@ from tracker.services import (
     diff_explanations,
     linear_import,
     pull_requests,
+    ticket_checks,
     triage,
 )
 
@@ -32,9 +34,18 @@ def start_run(
     trigger: models.CronRunTrigger | str,
     pid: int | None = None,
     kind: models.CronRunKind | str = models.CronRunKind.PASS,
+    *,
+    ticket: models.Ticket | None = None,
+    automation: models.Automation | str | None = None,
 ) -> models.CronRun:
-    """Record a run as ``running`` before any work happens, so a crash is still visible."""
-    return models.CronRun.objects.create(trigger=trigger, pid=pid, kind=kind)
+    """Record a run as ``running`` before any work happens, so a crash is still visible.
+
+    ``ticket`` and ``automation`` are what an ``on_demand`` run was asked for; the
+    clock-driven kinds leave both out.
+    """
+    return models.CronRun.objects.create(
+        trigger=trigger, pid=pid, kind=kind, ticket=ticket, automation=automation
+    )
 
 
 def running_run(
@@ -125,6 +136,8 @@ WRITE_BRIEFS = "write ticket briefs"
 IMPORT_PRS = "import pull requests from GitHub"
 TRIAGE_PRS = "triage pull request comments"
 EXPLAIN_DIFFS = "explain pull request diffs"
+CHECK_REQUIREMENTS = "check requirements"
+ASK_QUESTIONS = "ask questions"
 
 STEP_SETTINGS = {
     IMPORT_TICKETS: ("LINEAR_API_KEY", "LINEAR_ASSIGNEE_EMAIL"),
@@ -132,6 +145,8 @@ STEP_SETTINGS = {
     IMPORT_PRS: ("GITHUB_USER", "GITHUB_REPOS"),
     TRIAGE_PRS: ("GITHUB_USER", "REPO_DIRS", "CLAUDE_BIN", "CRON_WORK_DIR"),
     EXPLAIN_DIFFS: ("CLAUDE_BIN", "REPO_DIRS", "CRON_WORK_DIR"),
+    CHECK_REQUIREMENTS: ("CLAUDE_BIN", "REPO_DIRS"),
+    ASK_QUESTIONS: ("CLAUDE_BIN", "REPO_DIRS"),
 }
 
 REPO_DIRS_SETTING = "REPO_DIRS"
@@ -312,6 +327,8 @@ STEP_NOUNS = {
     IMPORT_PRS: "pull request",
     TRIAGE_PRS: "triage",
     EXPLAIN_DIFFS: "explanation",
+    CHECK_REQUIREMENTS: "requirement",
+    ASK_QUESTIONS: "answer",
 }
 
 # Each step of the pass, in the order it runs.
@@ -337,6 +354,19 @@ STEPS_BY_KIND = {
     models.CronRunKind.EXPLAIN_DIFFS: EXPLAIN_DIFFS_STEPS,
 }
 
+# The one step an on-demand run does, by the automation it was asked for. Each goes by
+# the name of the clock-driven step it is a single ticket's worth of, so it is checked
+# against the same settings and reads the same in an alert. The two ticket checks have
+# no clock-driven step to borrow a name from — nothing but a person ever starts them —
+# so they have steps of their own.
+ON_DEMAND_STEPS = {
+    models.Automation.TICKET_BRIEF: (WRITE_BRIEFS, briefs.brief_on_demand),
+    models.Automation.PR_TRIAGE: (TRIAGE_PRS, triage.triage_on_demand),
+    models.Automation.EXPLAIN_DIFF: (EXPLAIN_DIFFS, diff_explanations.explain_on_demand),
+    models.TicketCheck.REQUIREMENTS: (CHECK_REQUIREMENTS, ticket_checks.check_requirements),
+    models.TicketCheck.QUESTIONS: (ASK_QUESTIONS, ticket_checks.ask_questions),
+}
+
 
 # What to do when a step stands down before it starts, for the steps whose work would
 # otherwise be asked for again at once. The explain-diffs trigger starts a run whenever a
@@ -349,7 +379,21 @@ STAND_DOWN = {
 
 def steps_for(run: models.CronRun) -> dict:
     """The steps a run of this kind does, in order."""
+    if run.kind == models.CronRunKind.ON_DEMAND:
+        step, do_step = ON_DEMAND_STEPS[run.automation]
+        return {step: do_step}
     return STEPS_BY_KIND[run.kind]
+
+
+def stand_down(run: models.CronRun, step: str) -> None:
+    """Settle the work of a step that could not start, where leaving it would repeat.
+
+    Only the clock-driven kinds have such work. An on-demand run that stands down has
+    left nothing due behind it — the person asks again once the config is fixed — and
+    must not defer the PRs the minute cron is still owed.
+    """
+    if run.kind != models.CronRunKind.ON_DEMAND and step in STAND_DOWN:
+        STAND_DOWN[step](run)
 
 
 def counted(count: int, noun: str) -> str:
@@ -365,7 +409,8 @@ def execute(run: models.CronRun) -> models.CronRun:
     """Do the run's work, then close it out.
 
     Which work is decided by the run's ``kind``: a pass does its four steps, an
-    explain-diffs run its one. Everything below holds for both.
+    explain-diffs run its one, an on-demand run the one it was asked for. Everything
+    below holds for all three.
 
     Each step is checked against its config first; an unconfigured step is skipped and
     the pass carries on, so one missing variable never costs the whole run. A checkout
@@ -391,8 +436,7 @@ def execute(run: models.CronRun) -> models.CronRun:
         if missing:
             skip_step(run, step, missing)
         if missing or (unusable and step in REPO_DIR_STEPS):
-            if step in STAND_DOWN:
-                STAND_DOWN[step](run)
+            stand_down(run, step)
             continue
         try:
             done = do_step(run)

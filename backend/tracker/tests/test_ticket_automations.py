@@ -69,6 +69,8 @@ def test_the_api_names_a_switch_for_every_automation():
     automations = set(models.Automation.values)
     assert set(schemas.TicketAutomations.model_fields) == automations
     assert set(schemas.TicketAutomationsIn.model_fields) == automations | {"actor_session_id"}
+    assert set(schemas.TicketAutomationSwitches.model_fields) == automations
+    assert set(schemas.TicketAutomationRuns.model_fields) == automations
 
 
 def test_every_automation_is_on_for_a_new_ticket_in_the_detail_and_the_list(client):

@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, unwrap } from "@/api/client"
+import { api, errorDetail, unwrap } from "@/api/client"
 import type { components } from "@/api/schema.d.ts"
 
 export type PullRequest = components["schemas"]["PullRequestItem"]
@@ -60,19 +60,6 @@ export const pullRequestCommitsQueryKey = (pullRequestId: number) =>
 
 export const commitRangeExplanationsQueryKey = (pullRequestId: number) =>
   ["pull-requests", pullRequestId, "commit-explanations"] as const
-
-/**
- * The `detail` the backend put on an error response, if it put one there. The 400s and 502s
- * of the commit endpoints say exactly what went wrong ("base is not an ancestor of head…",
- * what `gh` printed), and that sentence is worth more to a person than a generic failure.
- */
-function errorDetail(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "detail" in error) {
-    const { detail } = error as { detail: unknown }
-    if (typeof detail === "string" && detail !== "") return detail
-  }
-  return undefined
-}
 
 /**
  * A PR's commits, newest first, a page at a time. Every page is read live from GitHub by the

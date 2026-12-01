@@ -8,15 +8,19 @@ from pydantic import Field, field_validator, model_validator
 from tracker.models import (
     FINISHED_TASK_STATES,
     AlertKind,
+    Automation,
     CommitRangeExplanationStatus,
     CronRunKind,
     CronRunStatus,
     CronRunTrigger,
     Priority,
+    RequirementKind,
+    RequirementVerdict,
     SessionPurpose,
     SessionStatus,
     TaskHistoryKind,
     TaskState,
+    TicketCheck,
     TimelineKind,
 )
 from tracker.services import actors, automations, tags
@@ -217,8 +221,8 @@ class TicketAutomations(Schema):
     explain_diff: bool
 
 
-class TicketAutomationsIn(Schema):
-    """The switches to move, per key; one left out is left as it is.
+class TicketAutomationSwitches(Schema):
+    """Switches named per key; one left out is not spoken for.
 
     A switch is on or off, so ``null`` is refused rather than read as either.
     """
@@ -226,7 +230,6 @@ class TicketAutomationsIn(Schema):
     ticket_brief: bool | None = None
     pr_triage: bool | None = None
     explain_diff: bool | None = None
-    actor_session_id: str
 
     @model_validator(mode="after")
     def reject_null(self):
@@ -235,6 +238,12 @@ class TicketAutomationsIn(Schema):
         if nulled:
             raise ValueError(f"{', '.join(sorted(nulled))}: null is not allowed")
         return self
+
+
+class TicketAutomationsIn(TicketAutomationSwitches):
+    """The switches to move, per key; one left out is left as it is."""
+
+    actor_session_id: str
 
 
 class TicketRef(Schema):
@@ -407,14 +416,201 @@ class TicketPullRequest(Schema):
     state: str
 
 
+class AutomationRun(Schema):
+    """One run of an automation a person asked for on a ticket, and how it went.
+
+    ``running`` until its worker closes it. ``finished`` means the run completed, not
+    that it produced anything: ``summary`` says what it dealt with ("1 brief", or "0
+    triages" when no reviewer was waiting) and ``problems`` holds what went wrong on
+    the way, in the words of the alerts it left. ``failed`` is a run whose worker
+    died; ``error`` says so.
+
+    ``sessions`` are the Claude Code sessions the run started, oldest first, each with
+    the directory it ran in: enough for the page to print the command that opens its
+    transcript (``cd <directory> && claude --resume <session_id>``). It is empty for
+    the moment between the button being pressed and the worker starting its session,
+    and stays empty for a run that stood down before starting one.
+    """
+
+    id: int
+    status: CronRunStatus
+    summary: str
+    error: str
+    problems: list[str]
+    sessions: list[Actor]
+    started_at: datetime
+    finished_at: datetime | None
+
+    @staticmethod
+    def resolve_sessions(obj):
+        return obj.sessions.order_by("created_at", "session_id")
+
+
+class TicketAutomationRuns(Schema):
+    """The newest on-demand run of each ``Automation`` on a ticket; null if never run."""
+
+    ticket_brief: AutomationRun | None
+    pr_triage: AutomationRun | None
+    explain_diff: AutomationRun | None
+
+
+class TicketCheckRuns(Schema):
+    """The newest on-demand run of each ``TicketCheck`` on a ticket; null if never run."""
+
+    requirements: AutomationRun | None
+    questions: AutomationRun | None
+
+
+class RequirementIn(Schema):
+    kind: RequirementKind
+    text: str
+    actor_session_id: str
+
+    @field_validator("text")
+    @classmethod
+    def non_empty(cls, value: str) -> str:
+        return _stripped_non_empty(value)
+
+
+class RequirementCheck(Schema):
+    """One session's verdict on a requirement, and the code it was reached against.
+
+    ``commit_sha`` is ``HEAD`` of the checkout the session ran in, read when it was
+    started at ``checked_at``; blank when that directory was not a git checkout.
+    ``session`` carries the directory, which is what makes the transcript resumable
+    (``cd <directory> && claude --resume <session_id>``); null once the row is gone.
+    """
+
+    id: int
+    verdict: RequirementVerdict
+    evidence: str
+    commit_sha: str
+    checked_at: datetime
+    session: Actor | None
+
+
+class Requirement(Schema):
+    """A requirement and every verdict a session has reached on it, newest first.
+
+    The first of ``checks`` is where the requirement stands; an empty list means
+    nobody has checked it yet.
+    """
+
+    id: int
+    kind: RequirementKind
+    text: str
+    created_at: datetime
+    checks: list[RequirementCheck]
+
+    @staticmethod
+    def resolve_checks(obj):
+        # Ordered by RequirementCheck.Meta.ordering; uses the prefetch cache when present.
+        return obj.checks.all()
+
+
+class QuestionIn(Schema):
+    text: str
+    actor_session_id: str
+
+    @field_validator("text")
+    @classmethod
+    def non_empty(cls, value: str) -> str:
+        return _stripped_non_empty(value)
+
+
+class QuestionAnswer(Schema):
+    """One asking of a question: the answer, who was asked, and against which code.
+
+    ``asked_at`` is when the session was started and ``commit_sha`` the commit its
+    checkout was on at that moment (blank when it was not a git checkout). ``session``
+    is null once that session row is gone.
+    """
+
+    id: int
+    answer: str
+    commit_sha: str
+    asked_at: datetime
+    session: Actor | None
+
+
+class Question(Schema):
+    """A question and every answer a session has given it, newest first."""
+
+    id: int
+    text: str
+    created_at: datetime
+    answers: list[QuestionAnswer]
+
+    @staticmethod
+    def resolve_answers(obj):
+        # Ordered by QuestionAnswer.Meta.ordering; uses the prefetch cache when present.
+        return obj.answers.all()
+
+
+class TicketDiffExplanation(Schema):
+    """The newest diff explanation among a ticket's pull requests.
+
+    The HTML comes from ``GET /tickets/{id}/explanation``. ``head_sha`` is the commit
+    it explains and ``explained_at`` when the run that wrote it finished; the pull
+    request is named so the page can say which one, and link the commit on GitHub.
+    """
+
+    pull_request_id: int
+    pull_request_number: int
+    pull_request_url: str
+    head_sha: str
+    explained_at: datetime
+
+    @staticmethod
+    def resolve_pull_request_number(obj) -> int:
+        return obj.pull_request.number
+
+    @staticmethod
+    def resolve_pull_request_url(obj) -> str:
+        return obj.pull_request.url
+
+    @staticmethod
+    def resolve_explained_at(obj) -> datetime:
+        # A run replaces its PR's explanation in place, so the last write is the run.
+        return obj.updated_at
+
+
 class TicketDetail(TicketListItem):
     description: str
+    # The checkout this ticket's sessions run in, chosen at import; blank means the
+    # configured default.
+    working_directory: str
     parent: TicketRef | None
     children: list[TicketListItem]
     tasks: list[Task]
     timeline: list[TimelineEntry]
     brief: TicketBrief | None
     pull_requests: list[TicketPullRequest]
+    # How the last on-demand run of each automation went (``POST
+    # /tickets/{id}/automations/{automation}/run``). The tickets router attaches both
+    # of these, so they are read as plain attributes.
+    automation_runs: TicketAutomationRuns
+    # The newest explanation of any of this ticket's pull requests; null until one of
+    # them has been explained.
+    latest_explanation: TicketDiffExplanation | None
+    # What the work has to satisfy, functional and non-functional together in the
+    # order they were written down, each with the verdicts sessions have reached.
+    requirements: list[Requirement]
+    # What somebody wants to know about the ticket, each with the answers it has had.
+    questions: list[Question]
+    # How the last run of each check went (``POST /tickets/{id}/checks/{check}/run``):
+    # the same shape as ``automation_runs``, and attached by the router the same way.
+    check_runs: TicketCheckRuns
+
+    @staticmethod
+    def resolve_requirements(obj):
+        # Oldest first; uses the prefetch cache set up by the tickets router.
+        return obj.requirements.all()
+
+    @staticmethod
+    def resolve_questions(obj):
+        # Oldest first; uses the prefetch cache set up by the tickets router.
+        return obj.questions.all()
 
     @staticmethod
     def resolve_pull_requests(obj):
@@ -457,8 +653,12 @@ class CronRun(Schema):
     status: CronRunStatus
     trigger: CronRunTrigger
     # ``pass`` for the fifteen-minute sweep, ``explain_diffs`` for the minute check of
-    # marked PRs; single flight holds per kind.
+    # marked PRs; single flight holds per kind. ``on_demand`` is one automation or
+    # ticket check a person ran on one ticket, named by the two fields below; they are
+    # null otherwise.
     kind: CronRunKind
+    ticket_id: int | None
+    automation: Automation | TicketCheck | None
     summary: str
     error: str
     pid: int | None
@@ -495,14 +695,21 @@ class Alert(Schema):
     # number is the only thing a person reads a pull request by.
     pull_request: PullRequestRef | None
     cron_run_id: int | None
-    dismissed_at: datetime | None
+    viewed_at: datetime | None
+    hidden_at: datetime | None
     created_at: datetime
 
 
 class AlertsSummary(Schema):
-    """What the nav badge shows: how many alerts are still waiting on a human."""
+    """What the nav badge shows: how many visible alerts nobody has looked at yet."""
 
-    undismissed_count: int
+    unviewed_count: int
+
+
+class ViewAllAlerts(Schema):
+    """How many unviewed alerts a "mark all viewed" marked."""
+
+    viewed_count: int
 
 
 class DiffExplanationRef(Schema):
@@ -649,7 +856,45 @@ class PullRequestPatch(Schema):
 
 
 class TicketImportIn(Schema):
+    """The Linear URLs to import and, optionally, the switches a new ticket is born with.
+
+    ``automations`` is how a ticket is kept out of a cron job from its first moment:
+    set afterwards, a switch races the next pass, which may already have started the
+    brief. A key left out stays on, as for any new ticket. Naming a switch is a ticket
+    write like the PATCH that moves one later, so it names its actor.
+
+    ``working_directory`` is the checkout a new ticket's sessions run in: an absolute
+    path (``~`` is expanded) to a directory on this machine. Left out or blank, the
+    ticket runs where every other ticket does.
+    """
+
     urls: list[str]
+    automations: TicketAutomationSwitches | None = None
+    actor_session_id: str | None = None
+    working_directory: str | None = None
+
+    @model_validator(mode="after")
+    def switches_name_their_actor(self):
+        named = self.automations is not None and self.automations.model_fields_set
+        if named and self.actor_session_id is None:
+            raise ValueError("actor_session_id is required with automations")
+        return self
+
+
+class Worktree(Schema):
+    """One numbered git worktree a ticket's sessions can run in."""
+
+    name: str
+    path: str
+    # The branch checked out there now; null when HEAD is detached or it is no checkout.
+    branch: str | None
+
+
+class Worktrees(Schema):
+    """What the import form offers for a working directory, and where it starts."""
+
+    default_directory: str
+    worktrees: list[Worktree]
 
 
 class TicketImportOutcome(str, Enum):

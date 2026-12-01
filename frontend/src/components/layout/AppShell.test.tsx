@@ -56,6 +56,48 @@ describe("AppShell", () => {
     expect(screen.getByRole("button", { name: /expand sidebar/i })).toBeInTheDocument()
   })
 
+  describe("theme toggle", () => {
+    // The theme lives on <html> and in localStorage, both of which outlive a render.
+    afterEach(() => {
+      document.documentElement.classList.remove("dark")
+      window.localStorage.clear()
+    })
+
+    it("switches between dark and light mode and remembers the choice", async () => {
+      const user = userEvent.setup()
+      renderWithProviders(<AppShell />)
+
+      // jsdom has no OS preference, so with nothing saved the app starts light.
+      expect(document.documentElement).not.toHaveClass("dark")
+
+      await user.click(screen.getByRole("button", { name: /switch to dark mode/i }))
+      expect(document.documentElement).toHaveClass("dark")
+      expect(window.localStorage.getItem("theme")).toBe("dark")
+
+      await user.click(screen.getByRole("button", { name: /switch to light mode/i }))
+      expect(document.documentElement).not.toHaveClass("dark")
+      expect(window.localStorage.getItem("theme")).toBe("light")
+    })
+
+    it("starts in the saved theme", () => {
+      window.localStorage.setItem("theme", "dark")
+      renderWithProviders(<AppShell />)
+
+      expect(document.documentElement).toHaveClass("dark")
+      expect(screen.getByRole("button", { name: /switch to light mode/i })).toBeInTheDocument()
+    })
+
+    it("stays reachable when the sidebar is collapsed", async () => {
+      const user = userEvent.setup()
+      renderWithProviders(<AppShell />)
+
+      await user.click(screen.getByRole("button", { name: /collapse sidebar/i }))
+      await user.click(screen.getByRole("button", { name: /switch to dark mode/i }))
+
+      expect(document.documentElement).toHaveClass("dark")
+    })
+  })
+
   // Badge convention: <span role="status" aria-label="3 tickets need human eyes">3</span>
   it("tickets nav item shows red badge with needs-human-eyes count from summary", async () => {
     server.use(summaryHandler(3))
@@ -84,9 +126,9 @@ describe("AppShell", () => {
     expect(within(tickets).queryByText("0")).toBeNull()
   })
 
-  // Same badge convention, counting undismissed alerts:
+  // Same badge convention, counting unviewed alerts:
   // <span role="status" aria-label="3 alerts">3</span>
-  it("alerts nav item shows undismissed alert count from summary", async () => {
+  it("alerts nav item shows unviewed alert count from summary", async () => {
     server.use(summaryHandler(2), alertsSummaryHandler(3))
     renderWithProviders(<AppShell />)
 

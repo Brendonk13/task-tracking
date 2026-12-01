@@ -6,6 +6,8 @@ class SessionPurpose(models.TextChoices):
     TICKET_BRIEF = "ticket_brief"
     PR_TRIAGE = "pr_triage"
     DIFF_EXPLANATION = "diff_explanation"
+    REQUIREMENTS_CHECK = "requirements_check"
+    TICKET_QUESTIONS = "ticket_questions"
 
 
 class SessionStatus(models.TextChoices):
@@ -98,6 +100,21 @@ class Automation(models.TextChoices):
     EXPLAIN_DIFF = "explain_diff"
 
 
+class TicketCheck(models.TextChoices):
+    """What a session can be asked to work out about a ticket, on request only.
+
+    ``requirements`` judges each of the ticket's requirements against the code as it
+    stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
+    no clock ever runs them, so there is no switch to turn off. They share the
+    automations' on-demand machinery all the same — a button, an ``on_demand``
+    ``CronRun`` naming the ticket and the check, a detached worker — because a session
+    takes minutes whoever asked for it.
+    """
+
+    REQUIREMENTS = "requirements"
+    QUESTIONS = "questions"
+
+
 class Ticket(models.Model):
     title = models.CharField(max_length=500)
     # One level only: a ticket with a parent may not itself be a parent. The API
@@ -131,6 +148,10 @@ class Ticket(models.Model):
     auto_ticket_brief = models.BooleanField(default=True)
     auto_pr_triage = models.BooleanField(default=True)
     auto_explain_diff = models.BooleanField(default=True)
+    # The checkout this ticket's sessions run in, when a person chose one at import.
+    # Blank for every other ticket, which means the configured default
+    # (``services.sessions.directory_for`` is the one place that reads it).
+    working_directory = models.TextField(blank=True, default="")
     tags = models.ManyToManyField(Tag, related_name="tickets", blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -155,6 +176,122 @@ class TimelineEntry(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
+
+
+class RequirementKind(models.TextChoices):
+    FUNCTIONAL = "functional"
+    NON_FUNCTIONAL = "non_functional"
+
+
+class Requirement(models.Model):
+    """One thing a ticket's work has to do (functional) or be (non-functional).
+
+    A requirement is a sentence a person or a session wrote down, so that "is this
+    ticket done?" can be asked of the code one sentence at a time. The wording is never
+    edited: a verdict is about the exact words it was given, so a requirement that
+    needs rewording is removed and added again, and starts with no verdict.
+    """
+
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="requirements")
+    kind = models.CharField(max_length=20, choices=RequirementKind.choices)
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+
+class RequirementVerdict(models.TextChoices):
+    """What a session concluded about one requirement.
+
+    ``unknown`` is a real answer, not a failure: a requirement such as "p95 stays
+    under 200ms" cannot be judged by reading code, and a session that says so is more
+    use than one that guesses.
+    """
+
+    SATISFIED = "satisfied"
+    PARTIAL = "partial"
+    NOT_SATISFIED = "not_satisfied"
+    UNKNOWN = "unknown"
+
+
+class RequirementCheck(models.Model):
+    """One session's verdict on one requirement, and the code it was reached against.
+
+    Rows are only ever added. The code moves on and a requirement that was not
+    satisfied on Monday is satisfied by Thursday, so each check keeps the commit the
+    checkout was on and when it was read; the newest is the requirement's standing.
+    """
+
+    requirement = models.ForeignKey(
+        Requirement, on_delete=models.CASCADE, related_name="checks"
+    )
+    verdict = models.CharField(max_length=20, choices=RequirementVerdict.choices)
+    # Why, in the session's words: the files and behaviour it judged by.
+    evidence = models.TextField(blank=True, default="")
+    # The run that reached the verdict, kept so a reader can resume its transcript;
+    # null once that session row is gone.
+    session = models.ForeignKey(
+        Session,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="requirement_checks",
+    )
+    # ``HEAD`` of the checkout the session ran in, read before it started. Blank when
+    # the directory was not a git checkout.
+    commit_sha = models.CharField(max_length=64, blank=True, default="")
+    # When the session was started, which is when the commit was read.
+    checked_at = models.DateTimeField()
+
+    class Meta:
+        # Newest first: the first row is the requirement's standing.
+        ordering = ["-checked_at", "-id"]
+
+
+class Question(models.Model):
+    """Something somebody wants to know about a ticket, put to a session on request.
+
+    Like a requirement, the wording is never edited: an answer is to the words that
+    were asked.
+    """
+
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="questions")
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+
+class QuestionAnswer(models.Model):
+    """One asking of a question: what the session answered, and against which code.
+
+    Rows are only ever added, for the reason ``RequirementCheck`` rows are: the same
+    question has a different answer once the code has moved, so every asking keeps the
+    session that was asked, the commit its checkout was on, and when.
+    """
+
+    question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name="answers")
+    answer = models.TextField()
+    # The session that was asked, kept so a reader can resume its transcript; null once
+    # that session row is gone.
+    session = models.ForeignKey(
+        Session,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="question_answers",
+    )
+    # ``HEAD`` of the checkout the session ran in, read before it started. Blank when
+    # the directory was not a git checkout.
+    commit_sha = models.CharField(max_length=64, blank=True, default="")
+    # When the session was started, which is when the question was put to it.
+    asked_at = models.DateTimeField()
+
+    class Meta:
+        # Newest first: the first row is the answer as it stands.
+        ordering = ["-asked_at", "-id"]
 
 
 class TaskState(models.TextChoices):
@@ -258,10 +395,15 @@ class CronRunKind(models.TextChoices):
     are separate kinds rather than one pass because they run on different clocks: a
     minute cron that had to wait out a pass would miss its minute, and a pass that had
     to wait for an explanation would skip a quarter hour.
+
+    ``on_demand`` is neither clock: one automation run on one ticket because a person
+    pressed its button. The run names both (``CronRun.ticket``, ``CronRun.automation``)
+    and does that one job for that one ticket, whatever the ticket's switches say.
     """
 
     PASS = "pass"
     EXPLAIN_DIFFS = "explain_diffs"
+    ON_DEMAND = "on_demand"
 
 
 class CronRun(models.Model):
@@ -283,6 +425,19 @@ class CronRun(models.Model):
     summary = models.TextField(default="", blank=True)
     error = models.TextField(default="", blank=True)
     pid = models.IntegerField(null=True, blank=True)
+    # What an ``on_demand`` run was asked to do, and to which ticket; both null on the
+    # two clock-driven kinds, which work through every ticket. The job is either one of
+    # the cron's automations or a ``TicketCheck``; the column keeps the name it had
+    # when automations were the only thing a person could ask for.
+    ticket = models.ForeignKey(
+        Ticket, null=True, blank=True, on_delete=models.SET_NULL, related_name="cron_runs"
+    )
+    automation = models.CharField(
+        max_length=20,
+        choices=[*Automation.choices, *TicketCheck.choices],
+        null=True,
+        blank=True,
+    )
     started_at = models.DateTimeField(auto_now_add=True)
     created_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
@@ -299,11 +454,23 @@ class CronRun(models.Model):
             # number of finished and failed runs in the history. It is keyed on the kind
             # because the kinds are different jobs on different clocks: a pass in
             # flight is no reason for the minute's explain-diffs check not to run.
+            # On-demand runs are left out: each is about one ticket, and a brief asked
+            # for on one ticket is no reason to refuse a triage asked for on another.
             models.UniqueConstraint(
                 fields=["kind"],
-                condition=models.Q(status=CronRunStatus.RUNNING),
+                condition=models.Q(status=CronRunStatus.RUNNING)
+                & ~models.Q(kind=CronRunKind.ON_DEMAND),
                 name="one_running_cron_run_per_kind",
-            )
+            ),
+            # Their single flight is per ticket and automation instead: pressing the
+            # same button twice must not pay for the same session twice.
+            models.UniqueConstraint(
+                fields=["ticket", "automation"],
+                condition=models.Q(
+                    status=CronRunStatus.RUNNING, kind=CronRunKind.ON_DEMAND
+                ),
+                name="one_running_on_demand_run_per_ticket_automation",
+            ),
         ]
 
 
@@ -338,8 +505,12 @@ class Alert(models.Model):
     pull_request = models.ForeignKey(
         "PullRequest", null=True, blank=True, on_delete=models.CASCADE, related_name="alerts"
     )
-    # Null until a human clears it; the column doubles as "is this still open?".
-    dismissed_at = models.DateTimeField(null=True, blank=True)
+    # Null until a human has seen it ("mark all viewed"); a viewed alert stays listed,
+    # it just stops counting toward the nav badge.
+    viewed_at = models.DateTimeField(null=True, blank=True)
+    # Null until a human hides it. A hidden alert leaves the main list for the "hidden"
+    # log; nothing is ever deleted.
+    hidden_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

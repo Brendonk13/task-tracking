@@ -52,6 +52,16 @@ export interface paths {
          *     once. When Linear itself cannot be reached no URL is to blame, so the whole call
          *     answers 502, and the transaction takes back what earlier URLs had imported: a
          *     caller who sees an error can send the same list again.
+         *
+         *     ``automations`` sets the switches a ticket this call creates is born with, in the
+         *     same transaction, so the cron cannot brief a ticket in the gap before a person
+         *     reaches its page. Each switch that is off is a timeline entry by the named actor.
+         *     A ticket that was ``adopted`` or already ``exists`` keeps the switches it has.
+         *
+         *     ``working_directory`` is the checkout a ticket this call creates runs its sessions
+         *     in (see ``services.sessions.directory_for``). It must be a directory on this
+         *     machine, or the call answers 400 before Linear is asked. Like the switches, it is
+         *     for new tickets only.
          */
         post: operations["tracker_api_tickets_import_tickets"];
         delete?: never;
@@ -170,6 +180,174 @@ export interface paths {
          *     triaged?" has an answer on the ticket itself.
          */
         patch: operations["tracker_api_tickets_set_automations"];
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/automations/{automation}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Automation
+         * @description Run one automation on this ticket now, instead of waiting for the cron to.
+         *
+         *     202 when this call started the run, 200 when one was already going for this ticket
+         *     and automation and the call joined it; either way the answer is the ticket, whose
+         *     ``automation_runs`` shows the run in flight. The work is done by a detached worker
+         *     (``services.on_demand``), so a caller follows it by re-reading the ticket.
+         *
+         *     The ticket's switch for the automation is not consulted — it is for what the cron
+         *     does unasked. What is run, per automation:
+         *
+         *     * ``ticket_brief``: a fresh brief, replacing the one the ticket has.
+         *     * ``pr_triage``: a triage of each open pull request with a comment nobody answered,
+         *       after re-reading its comments from GitHub.
+         *     * ``explain_diff``: a fresh explanation of each open pull request, whether or not
+         *       it has an interval and whether or not its head has moved.
+         *
+         *     400, with the reason as ``detail``, when there is nothing the run could work on: a
+         *     brief for a ticket with no Linear issue, a triage or an explanation for a ticket
+         *     with no open pull request.
+         *
+         *     Like a commit range asked for by hand, this is a request to the tracker rather than
+         *     a fact about the work, so no actor is named and no timeline entry is written; what
+         *     the run decides is written by its own session, as when the cron starts it.
+         */
+        post: operations["tracker_api_tickets_run_automation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/requirements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Requirement
+         * @description Write down one thing this ticket's work has to satisfy.
+         *
+         *     ``kind`` is ``functional`` (what it must do) or ``non_functional`` (what it must
+         *     be: fast, safe, observable). A ticket write like any other: it names its actor and
+         *     leaves a timeline entry. The wording cannot be edited afterwards, because the
+         *     verdicts are about the words they were given; remove it and add it again.
+         */
+        post: operations["tracker_api_tickets_add_requirement"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/requirements/{requirement_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Requirement
+         * @description Take a requirement off the ticket, with every verdict on it.
+         *
+         *     ``actor_session_id`` is a query parameter here, since a DELETE carries no body.
+         *     The timeline entry quotes the wording that was removed.
+         */
+        delete: operations["tracker_api_tickets_remove_requirement"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Question
+         * @description Write down something somebody wants to know about this ticket.
+         *
+         *     Nothing is asked yet: ``POST /tickets/{id}/checks/questions/run`` puts every
+         *     question on the ticket to a session. Like a requirement, a question names its
+         *     actor, leaves a timeline entry, and is removed and re-added rather than edited.
+         */
+        post: operations["tracker_api_tickets_add_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/questions/{question_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Question
+         * @description Take a question off the ticket, with every answer it was given.
+         */
+        delete: operations["tracker_api_tickets_remove_question"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/checks/{check}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Check
+         * @description Start a Claude Code session that works through one of this ticket's lists.
+         *
+         *     * ``requirements``: says, for each requirement, whether the code satisfies it
+         *       (``satisfied``, ``partial``, ``not_satisfied`` or ``unknown``) and why.
+         *     * ``questions``: answers each question.
+         *
+         *     One read-only session does the whole list, in the ticket's working directory (or
+         *     the default checkout when it has none). Each verdict and answer is added to its
+         *     row's history with the session, the commit that checkout was on and when, so an
+         *     earlier one is never overwritten.
+         *
+         *     It runs as an automation run does (``run_automation``): 202 when this call started
+         *     it, 200 when one was already going and the call joined it, and the answer is the
+         *     ticket, whose ``check_runs`` shows the run in flight. 400, with the reason as
+         *     ``detail``, when the list is empty.
+         */
+        post: operations["tracker_api_tickets_run_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/tickets/{ticket_id}/tasks": {
@@ -410,10 +588,11 @@ export interface paths {
         };
         /**
          * List Alerts
-         * @description The open alerts, or the whole history when ``dismissed=true``.
+         * @description The visible alerts, viewed or not; or only the hidden ones when ``hidden=true``.
          *
-         *     The page is a to-do list (§4 C5.6), so a dismissed alert leaves it by default;
-         *     nothing is deleted, and the flag asks for the full history instead.
+         *     Viewing an alert does not remove it from the list, so the page doubles as a log of
+         *     recent notifications. Hiding is the explicit "get this out of my way", and the hidden
+         *     ones stay reachable through the flag; nothing is deleted.
          */
         get: operations["tracker_api_alerts_list_alerts"];
         put?: never;
@@ -433,7 +612,7 @@ export interface paths {
         };
         /**
          * Alerts Summary
-         * @description What the nav badge counts: the same rows the default list shows.
+         * @description What the nav badge counts: visible alerts nobody has viewed yet.
          */
         get: operations["tracker_api_alerts_alerts_summary"];
         put?: never;
@@ -444,7 +623,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/alerts/{alert_id}/dismiss": {
+    "/api/alerts/view-all": {
         parameters: {
             query?: never;
             header?: never;
@@ -454,12 +633,39 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Dismiss Alert
-         * @description Mark an alert handled. A second call is a no-op in the A14 sense: 200, and the
-         *     stored ``dismissed_at`` stays the moment the first call wrote, so the history does
-         *     not lie about when the work was done.
+         * View All Alerts
+         * @description Mark every unviewed alert as seen in one go: the page's "Mark all viewed" button.
+         *
+         *     The alerts stay on the page; only the badge clears. ``up_to_id`` is the newest alert
+         *     the person had on screen. A cron pass can raise a new alert between the page loading
+         *     and the click, and only what was actually seen should count as viewed; ids only grow,
+         *     so anything above it stays unviewed. Already viewed alerts keep their first
+         *     ``viewed_at``.
          */
-        post: operations["tracker_api_alerts_dismiss_alert"];
+        post: operations["tracker_api_alerts_view_all_alerts"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/alerts/{alert_id}/hide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hide Alert
+         * @description Move an alert to the hidden log. Hiding counts as viewing it, too.
+         *
+         *     A second call is a no-op in the A14 sense: 200, and the stored timestamps stay the
+         *     moments the first call wrote, so the log does not lie about when it was handled.
+         */
+        post: operations["tracker_api_alerts_hide_alert"];
         delete?: never;
         options?: never;
         head?: never;
@@ -604,6 +810,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/worktrees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Worktrees
+         * @description The worktrees a ticket's sessions can run in, and the directory a form starts on.
+         *
+         *     Read from disk on every call, so a worktree made a minute ago is offered and the
+         *     branch shown is the one checked out now.
+         */
+        get: operations["tracker_api_worktrees_list_worktrees"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -618,10 +847,150 @@ export interface components {
             directory: string | null;
         };
         /**
+         * AutomationRun
+         * @description One run of an automation a person asked for on a ticket, and how it went.
+         *
+         *     ``running`` until its worker closes it. ``finished`` means the run completed, not
+         *     that it produced anything: ``summary`` says what it dealt with ("1 brief", or "0
+         *     triages" when no reviewer was waiting) and ``problems`` holds what went wrong on
+         *     the way, in the words of the alerts it left. ``failed`` is a run whose worker
+         *     died; ``error`` says so.
+         *
+         *     ``sessions`` are the Claude Code sessions the run started, oldest first, each with
+         *     the directory it ran in: enough for the page to print the command that opens its
+         *     transcript (``cd <directory> && claude --resume <session_id>``). It is empty for
+         *     the moment between the button being pressed and the worker starting its session,
+         *     and stays empty for a run that stood down before starting one.
+         */
+        AutomationRun: {
+            /** Id */
+            id: number;
+            status: components["schemas"]["CronRunStatus"];
+            /** Summary */
+            summary: string;
+            /** Error */
+            error: string;
+            /** Problems */
+            problems: string[];
+            /** Sessions */
+            sessions: components["schemas"]["Actor"][];
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Finished At */
+            finished_at: string | null;
+        };
+        /**
+         * CronRunStatus
+         * @enum {string}
+         */
+        CronRunStatus: "running" | "finished" | "failed";
+        /**
          * Priority
          * @enum {string}
          */
         Priority: "urgent" | "high" | "medium" | "low" | "none";
+        /**
+         * Question
+         * @description A question and every answer a session has given it, newest first.
+         */
+        Question: {
+            /** Id */
+            id: number;
+            /** Text */
+            text: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Answers */
+            answers: components["schemas"]["QuestionAnswer"][];
+        };
+        /**
+         * QuestionAnswer
+         * @description One asking of a question: the answer, who was asked, and against which code.
+         *
+         *     ``asked_at`` is when the session was started and ``commit_sha`` the commit its
+         *     checkout was on at that moment (blank when it was not a git checkout). ``session``
+         *     is null once that session row is gone.
+         */
+        QuestionAnswer: {
+            /** Id */
+            id: number;
+            /** Answer */
+            answer: string;
+            /** Commit Sha */
+            commit_sha: string;
+            /**
+             * Asked At
+             * Format: date-time
+             */
+            asked_at: string;
+            session: components["schemas"]["Actor"] | null;
+        };
+        /**
+         * Requirement
+         * @description A requirement and every verdict a session has reached on it, newest first.
+         *
+         *     The first of ``checks`` is where the requirement stands; an empty list means
+         *     nobody has checked it yet.
+         */
+        Requirement: {
+            /** Id */
+            id: number;
+            kind: components["schemas"]["RequirementKind"];
+            /** Text */
+            text: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Checks */
+            checks: components["schemas"]["RequirementCheck"][];
+        };
+        /**
+         * RequirementCheck
+         * @description One session's verdict on a requirement, and the code it was reached against.
+         *
+         *     ``commit_sha`` is ``HEAD`` of the checkout the session ran in, read when it was
+         *     started at ``checked_at``; blank when that directory was not a git checkout.
+         *     ``session`` carries the directory, which is what makes the transcript resumable
+         *     (``cd <directory> && claude --resume <session_id>``); null once the row is gone.
+         */
+        RequirementCheck: {
+            /** Id */
+            id: number;
+            verdict: components["schemas"]["RequirementVerdict"];
+            /** Evidence */
+            evidence: string;
+            /** Commit Sha */
+            commit_sha: string;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            session: components["schemas"]["Actor"] | null;
+        };
+        /**
+         * RequirementKind
+         * @enum {string}
+         */
+        RequirementKind: "functional" | "non_functional";
+        /**
+         * RequirementVerdict
+         * @description What a session concluded about one requirement.
+         *
+         *     ``unknown`` is a real answer, not a failure: a requirement such as "p95 stays
+         *     under 200ms" cannot be judged by reading code, and a session that says so is more
+         *     use than one that guesses.
+         * @enum {string}
+         */
+        RequirementVerdict: "satisfied" | "partial" | "not_satisfied" | "unknown";
         /** Task */
         Task: {
             /** Id */
@@ -654,6 +1023,15 @@ export interface components {
          */
         TaskState: "todo" | "in_progress" | "done" | "cancelled";
         /**
+         * TicketAutomationRuns
+         * @description The newest on-demand run of each ``Automation`` on a ticket; null if never run.
+         */
+        TicketAutomationRuns: {
+            ticket_brief: components["schemas"]["AutomationRun"] | null;
+            pr_triage: components["schemas"]["AutomationRun"] | null;
+            explain_diff: components["schemas"]["AutomationRun"] | null;
+        };
+        /**
          * TicketAutomations
          * @description Which of the cron's automations are on for a ticket: one field per ``Automation``.
          *
@@ -677,6 +1055,14 @@ export interface components {
             md_path: string;
             /** Html Path */
             html_path: string;
+        };
+        /**
+         * TicketCheckRuns
+         * @description The newest on-demand run of each ``TicketCheck`` on a ticket; null if never run.
+         */
+        TicketCheckRuns: {
+            requirements: components["schemas"]["AutomationRun"] | null;
+            questions: components["schemas"]["AutomationRun"] | null;
         };
         /** TicketDetail */
         TicketDetail: {
@@ -716,6 +1102,8 @@ export interface components {
             updated_at: string;
             /** Description */
             description: string;
+            /** Working Directory */
+            working_directory: string;
             parent: components["schemas"]["TicketRef"] | null;
             /** Children */
             children: components["schemas"]["TicketListItem"][];
@@ -726,6 +1114,36 @@ export interface components {
             brief: components["schemas"]["TicketBrief"] | null;
             /** Pull Requests */
             pull_requests: components["schemas"]["TicketPullRequest"][];
+            automation_runs: components["schemas"]["TicketAutomationRuns"];
+            latest_explanation: components["schemas"]["TicketDiffExplanation"] | null;
+            /** Requirements */
+            requirements: components["schemas"]["Requirement"][];
+            /** Questions */
+            questions: components["schemas"]["Question"][];
+            check_runs: components["schemas"]["TicketCheckRuns"];
+        };
+        /**
+         * TicketDiffExplanation
+         * @description The newest diff explanation among a ticket's pull requests.
+         *
+         *     The HTML comes from ``GET /tickets/{id}/explanation``. ``head_sha`` is the commit
+         *     it explains and ``explained_at`` when the run that wrote it finished; the pull
+         *     request is named so the page can say which one, and link the commit on GitHub.
+         */
+        TicketDiffExplanation: {
+            /** Pull Request Id */
+            pull_request_id: number;
+            /** Pull Request Number */
+            pull_request_number: number;
+            /** Pull Request Url */
+            pull_request_url: string;
+            /** Head Sha */
+            head_sha: string;
+            /**
+             * Explained At
+             * Format: date-time
+             */
+            explained_at: string;
         };
         /** TicketListItem */
         TicketListItem: {
@@ -863,10 +1281,41 @@ export interface components {
             /** Message */
             message?: string | null;
         };
-        /** TicketImportIn */
+        /**
+         * TicketAutomationSwitches
+         * @description Switches named per key; one left out is not spoken for.
+         *
+         *     A switch is on or off, so ``null`` is refused rather than read as either.
+         */
+        TicketAutomationSwitches: {
+            /** Ticket Brief */
+            ticket_brief?: boolean | null;
+            /** Pr Triage */
+            pr_triage?: boolean | null;
+            /** Explain Diff */
+            explain_diff?: boolean | null;
+        };
+        /**
+         * TicketImportIn
+         * @description The Linear URLs to import and, optionally, the switches a new ticket is born with.
+         *
+         *     ``automations`` is how a ticket is kept out of a cron job from its first moment:
+         *     set afterwards, a switch races the next pass, which may already have started the
+         *     brief. A key left out stays on, as for any new ticket. Naming a switch is a ticket
+         *     write like the PATCH that moves one later, so it names its actor.
+         *
+         *     ``working_directory`` is the checkout a new ticket's sessions run in: an absolute
+         *     path (``~`` is expanded) to a directory on this machine. Left out or blank, the
+         *     ticket runs where every other ticket does.
+         */
         TicketImportIn: {
             /** Urls */
             urls: string[];
+            automations?: components["schemas"]["TicketAutomationSwitches"] | null;
+            /** Actor Session Id */
+            actor_session_id?: string | null;
+            /** Working Directory */
+            working_directory?: string | null;
         };
         /** TicketsSummary */
         TicketsSummary: {
@@ -923,8 +1372,6 @@ export interface components {
         /**
          * TicketAutomationsIn
          * @description The switches to move, per key; one left out is left as it is.
-         *
-         *     A switch is on or off, so ``null`` is refused rather than read as either.
          */
         TicketAutomationsIn: {
             /** Ticket Brief */
@@ -936,6 +1383,49 @@ export interface components {
             /** Actor Session Id */
             actor_session_id: string;
         };
+        /**
+         * Automation
+         * @description What the cron does to a ticket unasked, each of which one ticket can switch off.
+         *
+         *     The cron treats every ticket alike, and that is wrong for some of them: a ticket
+         *     somebody else is really driving does not want its review comments triaged, and one
+         *     that is understood already does not want a paid brief. So each automation has a
+         *     switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+         *
+         *     Only standing work is listed here — what happens because a clock ticked. Something
+         *     a person asks for by name (a commit range explained, a Linear URL imported) is not
+         *     an automation and has no switch: asking was the request.
+         * @enum {string}
+         */
+        Automation: "ticket_brief" | "pr_triage" | "explain_diff";
+        /** RequirementIn */
+        RequirementIn: {
+            kind: components["schemas"]["RequirementKind"];
+            /** Text */
+            text: string;
+            /** Actor Session Id */
+            actor_session_id: string;
+        };
+        /** QuestionIn */
+        QuestionIn: {
+            /** Text */
+            text: string;
+            /** Actor Session Id */
+            actor_session_id: string;
+        };
+        /**
+         * TicketCheck
+         * @description What a session can be asked to work out about a ticket, on request only.
+         *
+         *     ``requirements`` judges each of the ticket's requirements against the code as it
+         *     stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
+         *     no clock ever runs them, so there is no switch to turn off. They share the
+         *     automations' on-demand machinery all the same — a button, an ``on_demand``
+         *     ``CronRun`` naming the ticket and the check, a detached worker — because a session
+         *     takes minutes whoever asked for it.
+         * @enum {string}
+         */
+        TicketCheck: "requirements" | "questions";
         /** TaskDetail */
         TaskDetail: {
             /** Id */
@@ -1041,7 +1531,7 @@ export interface components {
          * SessionPurpose
          * @enum {string}
          */
-        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation";
+        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation" | "requirements_check" | "ticket_questions";
         /**
          * SessionStatus
          * @enum {string}
@@ -1095,6 +1585,10 @@ export interface components {
             status: components["schemas"]["CronRunStatus"];
             trigger: components["schemas"]["CronRunTrigger"];
             kind: components["schemas"]["CronRunKind"];
+            /** Ticket Id */
+            ticket_id: number | null;
+            /** Automation */
+            automation: components["schemas"]["Automation"] | components["schemas"]["TicketCheck"] | null;
             /** Summary */
             summary: string;
             /** Error */
@@ -1123,14 +1617,13 @@ export interface components {
          *     are separate kinds rather than one pass because they run on different clocks: a
          *     minute cron that had to wait out a pass would miss its minute, and a pass that had
          *     to wait for an explanation would skip a quarter hour.
+         *
+         *     ``on_demand`` is neither clock: one automation run on one ticket because a person
+         *     pressed its button. The run names both (``CronRun.ticket``, ``CronRun.automation``)
+         *     and does that one job for that one ticket, whatever the ticket's switches say.
          * @enum {string}
          */
-        CronRunKind: "pass" | "explain_diffs";
-        /**
-         * CronRunStatus
-         * @enum {string}
-         */
-        CronRunStatus: "running" | "finished" | "failed";
+        CronRunKind: "pass" | "explain_diffs" | "on_demand";
         /**
          * CronRunTrigger
          * @enum {string}
@@ -1157,8 +1650,10 @@ export interface components {
             pull_request: components["schemas"]["PullRequestRef"] | null;
             /** Cron Run Id */
             cron_run_id: number | null;
-            /** Dismissed At */
-            dismissed_at: string | null;
+            /** Viewed At */
+            viewed_at: string | null;
+            /** Hidden At */
+            hidden_at: string | null;
             /**
              * Created At
              * Format: date-time
@@ -1182,11 +1677,19 @@ export interface components {
         };
         /**
          * AlertsSummary
-         * @description What the nav badge shows: how many alerts are still waiting on a human.
+         * @description What the nav badge shows: how many visible alerts nobody has looked at yet.
          */
         AlertsSummary: {
-            /** Undismissed Count */
-            undismissed_count: number;
+            /** Unviewed Count */
+            unviewed_count: number;
+        };
+        /**
+         * ViewAllAlerts
+         * @description How many unviewed alerts a "mark all viewed" marked.
+         */
+        ViewAllAlerts: {
+            /** Viewed Count */
+            viewed_count: number;
         };
         /**
          * DiffExplanationRef
@@ -1367,6 +1870,28 @@ export interface components {
             base_sha: string;
             /** Head Sha */
             head_sha: string;
+        };
+        /**
+         * Worktree
+         * @description One numbered git worktree a ticket's sessions can run in.
+         */
+        Worktree: {
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Branch */
+            branch: string | null;
+        };
+        /**
+         * Worktrees
+         * @description What the import form offers for a working directory, and where it starts.
+         */
+        Worktrees: {
+            /** Default Directory */
+            default_directory: string;
+            /** Worktrees */
+            worktrees: components["schemas"]["Worktree"][];
         };
     };
     responses: never;
@@ -1615,6 +2140,194 @@ export interface operations {
         responses: {
             /** @description OK */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_run_automation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+                /**
+                 * @description What the cron does to a ticket unasked, each of which one ticket can switch off.
+                 *
+                 *     The cron treats every ticket alike, and that is wrong for some of them: a ticket
+                 *     somebody else is really driving does not want its review comments triaged, and one
+                 *     that is understood already does not want a paid brief. So each automation has a
+                 *     switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+                 *
+                 *     Only standing work is listed here — what happens because a clock ticked. Something
+                 *     a person asks for by name (a commit range explained, a Linear URL imported) is not
+                 *     an automation and has no switch: asking was the request.
+                 */
+                automation: "ticket_brief" | "pr_triage" | "explain_diff";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_add_requirement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequirementIn"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_remove_requirement: {
+        parameters: {
+            query: {
+                actor_session_id: string;
+            };
+            header?: never;
+            path: {
+                ticket_id: number;
+                requirement_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_add_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuestionIn"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_remove_question: {
+        parameters: {
+            query: {
+                actor_session_id: string;
+            };
+            header?: never;
+            path: {
+                ticket_id: number;
+                question_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_run_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+                /**
+                 * @description What a session can be asked to work out about a ticket, on request only.
+                 *
+                 *     ``requirements`` judges each of the ticket's requirements against the code as it
+                 *     stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
+                 *     no clock ever runs them, so there is no switch to turn off. They share the
+                 *     automations' on-demand machinery all the same — a button, an ``on_demand``
+                 *     ``CronRun`` naming the ticket and the check, a detached worker — because a session
+                 *     takes minutes whoever asked for it.
+                 */
+                check: "requirements" | "questions";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+            /** @description Accepted */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1942,7 +2655,7 @@ export interface operations {
     tracker_api_alerts_list_alerts: {
         parameters: {
             query?: {
-                dismissed?: boolean;
+                hidden?: boolean;
             };
             header?: never;
             path?: never;
@@ -1981,7 +2694,29 @@ export interface operations {
             };
         };
     };
-    tracker_api_alerts_dismiss_alert: {
+    tracker_api_alerts_view_all_alerts: {
+        parameters: {
+            query?: {
+                up_to_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ViewAllAlerts"];
+                };
+            };
+        };
+    };
+    tracker_api_alerts_hide_alert: {
         parameters: {
             query?: never;
             header?: never;
@@ -2175,6 +2910,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitRangeExplanation"];
+                };
+            };
+        };
+    };
+    tracker_api_worktrees_list_worktrees: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Worktrees"];
                 };
             };
         };

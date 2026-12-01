@@ -14,3 +14,16 @@ export function unwrap<T>(result: { data?: T; error?: unknown }, message: string
   }
   return result.data
 }
+
+/**
+ * The `detail` the backend put on an error response, if it put one there. Its 400s and 502s
+ * say exactly what went wrong ("base is not an ancestor of head…", what `gh` printed, that
+ * Linear could not be asked), and that sentence is worth more to a person than a generic failure.
+ */
+export function errorDetail(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "detail" in error) {
+    const { detail } = error as { detail: unknown }
+    if (typeof detail === "string" && detail !== "") return detail
+  }
+  return undefined
+}

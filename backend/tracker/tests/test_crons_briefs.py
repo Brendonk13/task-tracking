@@ -186,24 +186,97 @@ def test_ticket_brief_session_can_read_linear_but_every_linear_write_tool_is_dis
     assert len(invocations) == 1, fake_processes.argvs_to("claude")
     call = invocations[0]
 
+    # Linear's MCP server is named by how it was installed (the claude.ai connector or
+    # the Claude Code plugin), and a rule naming the one this machine lacks matches
+    # nothing: the run is denied Linear and briefs a ticket it never read. So both are
+    # named, in the allow list and the deny list alike.
     allowed = call.values_after("--allowedTools")
-    assert "mcp__claude_ai_Linear__get_*" in allowed, call.argv
-    assert "mcp__claude_ai_Linear__list_*" in allowed, call.argv
-
     disallowed = call.values_after("--disallowedTools")
-    for write_tool in (
-        "mcp__claude_ai_Linear__create_*",
-        "mcp__claude_ai_Linear__update_*",
-        "mcp__claude_ai_Linear__delete_*",
-        "mcp__claude_ai_Linear__save_*",
-        "Bash(gh pr comment:*)",
-        "Bash(git push:*)",
-    ):
+    for server in ("claude_ai_Linear", "plugin_linear_linear"):
+        assert f"mcp__{server}__get_*" in allowed, call.argv
+        assert f"mcp__{server}__list_*" in allowed, call.argv
+        for write in ("create_*", "update_*", "delete_*", "save_*"):
+            assert f"mcp__{server}__{write}" in disallowed, call.argv
+    for write_tool in ("Bash(gh pr comment:*)", "Bash(git push:*)"):
         assert write_tool in disallowed, call.argv
+    # A wakeup left pending keeps ``claude -p`` alive after its work is done, and the
+    # run it belongs to reading "running" with it.
+    assert "ScheduleWakeup" in disallowed, call.argv
 
     system_prompt = call.arg_after("--append-system-prompt")
     assert system_prompt is not None, call.argv
     assert "READ-ONLY" in system_prompt.upper(), system_prompt
+
+
+def test_ticket_brief_session_may_read_every_other_mcp_server_and_write_to_none(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """Slack, Notion, Datadog and LaunchDarkly are open to a brief, but only to read.
+
+    A ticket's background is wherever its authors left it, so each server is allowed
+    whole rather than tool by tool. That makes the deny list the only thing keeping an
+    unattended run from sending a message or flipping a flag, so one write tool per
+    server is asserted by the name the server really gives it — the servers share no
+    naming scheme, and a deny rule that matches no tool is silently no rule at all.
+    """
+    linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
+    fake_processes.on(
+        "claude",
+        stdout=fakes.claude_result(
+            {
+                "md_path": f"{cron_settings.BRIEFS_DIR}/2026-09-17-CON-7.md",
+                "html_path": f"{cron_settings.BRIEFS_DIR}/2026-09-17-CON-7.html",
+                "next_step": "diagnose",
+                "summary": "CON-7 is a bug in the external handoff dispatcher.",
+            }
+        ),
+    )
+
+    run_cron(client)
+
+    calls = fake_processes.calls_to("claude")
+    assert calls, "no claude process was started at all"
+    call = calls[0]
+    allowed = call.values_after("--allowedTools")
+    disallowed = call.values_after("--disallowedTools")
+
+    for server in (
+        "plugin_slack_slack",
+        "plugin_datadog_mcp",
+        "notion",
+        "launchdarkly",
+        "sleeper",
+    ):
+        assert f"mcp__{server}__*" in allowed, call.argv
+
+    def is_denied(tool: str) -> bool:
+        return any(
+            tool.startswith(rule[:-1]) if rule.endswith("*") else tool == rule
+            for rule in disallowed
+        )
+
+    for write_tool in (
+        "mcp__plugin_slack_slack__slack_send_message",
+        "mcp__plugin_slack_slack__slack_add_reaction",
+        "mcp__plugin_datadog_mcp__execute_code_write",
+        "mcp__plugin_datadog_mcp__upsert_datadog_dashboard",
+        "mcp__notion__notion-update-page",
+        "mcp__notion__notion-calendar-create-events",
+        "mcp__launchdarkly__toggle-flag",
+        "mcp__launchdarkly__update-flag-targeting",
+        "mcp__launchdarkly__get-sdk-key",
+    ):
+        assert is_denied(write_tool), write_tool
+    for read_tool in (
+        "mcp__plugin_slack_slack__slack_read_thread",
+        "mcp__plugin_datadog_mcp__execute_code",
+        "mcp__notion__notion-fetch",
+        "mcp__launchdarkly__get-flags",
+    ):
+        assert not is_denied(read_tool), read_tool
+
+    # Plannotator's tools wait on a person, and nobody is watching this run.
+    assert not any("plannotator" in tool for tool in allowed), allowed
 
 
 def test_brief_paths_from_structured_output_are_stored_and_served(

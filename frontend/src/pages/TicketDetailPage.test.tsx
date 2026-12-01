@@ -1,6 +1,7 @@
-import { screen, waitFor, within } from "@testing-library/react"
+import { act, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { http, HttpResponse } from "msw"
+import { afterEach, vi } from "vitest"
 import { Route, Routes } from "react-router-dom"
 import type { components } from "@/api/schema.d.ts"
 import { AppShell } from "@/components/layout/AppShell"
@@ -8,6 +9,7 @@ import { TicketDetailPage } from "@/pages/TicketDetailPage"
 import {
   BUILT_IN_STATUSES,
   HUMAN_ACTOR,
+  makeAutomationRun,
   makeTask,
   makeTaskHistoryEntry,
   makeTicket,
@@ -69,6 +71,32 @@ describe("TicketDetailPage", () => {
     expect(screen.getByText("backend")).toBeInTheDocument()
     expect(screen.getByText("auth")).toBeInTheDocument()
     expect(screen.getByText("infra")).toBeInTheDocument()
+  })
+
+  // Working-directory convention: a ticket whose sessions run somewhere other than the default
+  // checkout shows "Working directory" and the path, verbatim, in the header. Read-only: it is
+  // chosen at import. A blank `working_directory` (the default) shows no such line at all.
+  it("shows the working directory when the ticket has one and nothing when it is blank", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          working_directory: "/home/dev/worktrees/1_lint",
+        }),
+      ),
+      ticketDetailHandler(makeTicketDetail({ id: 8, title: "Write docs", working_directory: "" })),
+    )
+    const { unmount } = renderDetail(7)
+
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    expect(screen.getByText("/home/dev/worktrees/1_lint")).toBeInTheDocument()
+    expect(screen.getByText(/working directory/i)).toBeInTheDocument()
+    unmount()
+
+    renderDetail(8)
+    await screen.findByRole("heading", { level: 1, name: "Write docs" })
+    expect(screen.queryByText(/working directory/i)).toBeNull()
   })
 
   // Timeline convention: <ol aria-label="Timeline"> rendered in API order (oldest first),
@@ -438,6 +466,31 @@ describe("TicketDetailPage", () => {
     renderDetail(8)
     await screen.findByRole("heading", { level: 1, name: "Write docs" })
     expect(screen.queryByText(/\bCON-\d+\b/)).toBeNull()
+  })
+
+  // Tab title convention: while a ticket is open the browser tab is named after its Linear
+  // identifier, or its title when it has none; leaving the page restores the previous title.
+  it("names the browser tab after the linear identifier, falling back to the title", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({ id: 7, title: "Fix login", linear_identifier: "CON-2978" }),
+      ),
+      ticketDetailHandler(
+        makeTicketDetail({ id: 8, title: "Write docs", linear_identifier: null }),
+      ),
+    )
+    document.title = "Task Tracking"
+
+    const withIdentifier = renderDetail(7)
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    expect(document.title).toBe("CON-2978")
+
+    withIdentifier.unmount()
+    expect(document.title).toBe("Task Tracking")
+
+    renderDetail(8)
+    await screen.findByRole("heading", { level: 1, name: "Write docs" })
+    expect(document.title).toBe("Write docs")
   })
 
   // Brief convention: when the ticket has a `brief`, the header shows an anchor beside the
@@ -941,6 +994,29 @@ describe("TicketDetailPage", () => {
     expect(screen.queryByText(/sub-ticket of/i)).not.toBeInTheDocument()
     expect(screen.queryByRole("list", { name: /sub-tickets/i })).not.toBeInTheDocument()
   })
+
+  // The two lists a session can be asked about sit after the sub-tickets and before the tasks;
+  // what each section does is tested beside its component.
+  it("shows the requirements and questions after the sub-tickets and before the tasks", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({ id: 7, title: "Fix login", children: [makeTicket({ id: 8 })] }),
+      ),
+    )
+    renderDetail(7)
+
+    const order = [
+      await screen.findByRole("region", { name: "Sub-tickets" }),
+      screen.getByRole("region", { name: "Requirements" }),
+      screen.getByRole("region", { name: "Questions" }),
+      screen.getByRole("region", { name: "Tasks" }),
+    ]
+    for (let index = 1; index < order.length; index++) {
+      expect(
+        order[index - 1]!.compareDocumentPosition(order[index]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+    }
+  })
 })
 
 // Tasks convention: a "Tasks" section with <ul aria-label="Tasks">, one <li data-state=...
@@ -1253,3 +1329,318 @@ describe("TicketDetailPage automations", () => {
     expect(list).not.toHaveTextContent(/paused/i)
   })
 })
+
+// Run-now convention: each automation's row (a listitem in the "Automations" region) has a
+// button named "Run {label} now" reading "Run now". Pressing it POSTs
+// /api/tickets/{id}/automations/{automation}/run with no body — whether or not the box is ticked
+// — and the answer (the ticket, with the run in flight) makes the button read "Running…" and
+// disabled. The ticket is polled while a run is in flight; when it ends the row says "Last run
+// {when} · {summary}", and anything that went wrong (`problems`, or `error` for a run that
+// failed) is shown as an alert in that row. A refused run shows the backend's `detail` there too.
+//
+// Latest explanation convention: when `latest_explanation` is not null, the "Diff explanations"
+// row has a link named "View latest explanation" to /api/tickets/{id}/explanation (new tab), and
+// says when it ran and on which commit — the short sha, linking to that commit on the PR.
+describe("TicketDetailPage run automation now", () => {
+  beforeEach(() => {
+    server.use(statusesHandler())
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function automationRow(label: string) {
+    const section = await screen.findByRole("region", { name: "Automations" })
+    return within(section).getByRole("checkbox", { name: label }).closest("li")!
+  }
+
+  it("offers a Run now button for every automation, and none has run yet", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
+    renderDetail(7)
+
+    const section = await screen.findByRole("region", { name: "Automations" })
+    for (const label of ["Ticket brief", "PR comment triage", "Diff explanations"]) {
+      const button = within(section).getByRole("button", { name: `Run ${label} now` })
+      expect(button).toBeEnabled()
+      expect(button).toHaveTextContent("Run now")
+    }
+    expect(section).not.toHaveTextContent(/last run/i)
+    expect(within(section).queryByRole("link", { name: /latest explanation/i })).toBeNull()
+  })
+
+  it("runs an automation that is switched off, reads Running, then says how it ended", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const ticket = statefulTicketDetail(
+      makeTicketDetail({
+        id: 7,
+        title: "Fix login",
+        automations: { ticket_brief: false, pr_triage: true, explain_diff: true },
+      }),
+    )
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const row = await automationRow("Ticket brief")
+    expect(screen.queryByRole("link", { name: /open brief/i })).toBeNull()
+    await user.click(within(row).getByRole("button", { name: "Run Ticket brief now" }))
+
+    await waitFor(() =>
+      expect(within(row).getByRole("button", { name: "Run Ticket brief now" })).toBeDisabled(),
+    )
+    expect(within(row).getByRole("button", { name: "Run Ticket brief now" })).toHaveTextContent(
+      "Running…",
+    )
+    expect(ticket.runRequests).toEqual(["ticket_brief"])
+    // Only the row that was pressed is running, and its box is still unticked.
+    expect(screen.getByRole("button", { name: "Run PR comment triage now" })).toBeEnabled()
+    expect(within(row).getByRole("checkbox", { name: "Ticket brief" })).not.toBeChecked()
+
+    // The worker finishes on its own; the ticket is polled, so the next poll shows it.
+    ticket.finishRun(
+      "ticket_brief",
+      { summary: "1 brief" },
+      { brief: { md_path: "/briefs/CON-7.md", html_path: "/briefs/CON-7.html" } },
+    )
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+
+    await waitFor(() => expect(row).toHaveTextContent(/last run .* · 1 brief/i))
+    expect(within(row).getByRole("button", { name: "Run Ticket brief now" })).toBeEnabled()
+    expect(within(row).getByRole("button", { name: "Run Ticket brief now" })).toHaveTextContent(
+      "Run now",
+    )
+    expect(within(row).queryByRole("alert")).toBeNull()
+    // What the run produced arrived with the same poll.
+    expect(screen.getByRole("link", { name: /open brief/i })).toBeInTheDocument()
+  })
+
+  it("shows what went wrong during a run that finished, in the row that ran it", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automation_runs: {
+            ticket_brief: makeAutomationRun({
+              status: "finished",
+              finished_at: "2026-09-13T12:05:00Z",
+              problems: ["Brief for CON-7 failed: exited 1: credit balance too low"],
+            }),
+            pr_triage: null,
+            explain_diff: makeAutomationRun({
+              status: "failed",
+              finished_at: "2026-09-13T12:05:00Z",
+              error: "Worker process 4243 is gone; the run was abandoned.",
+            }),
+          },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const briefRow = await automationRow("Ticket brief")
+    expect(within(briefRow).getByRole("alert")).toHaveTextContent(
+      "Brief for CON-7 failed: exited 1: credit balance too low",
+    )
+    expect(within(briefRow).getByRole("button", { name: "Run Ticket brief now" })).toBeEnabled()
+
+    const explainRow = await automationRow("Diff explanations")
+    expect(explainRow).toHaveTextContent(/last run failed/i)
+    expect(within(explainRow).getByRole("alert")).toHaveTextContent(
+      "Worker process 4243 is gone; the run was abandoned.",
+    )
+    expect(within(await automationRow("PR comment triage")).queryByRole("alert")).toBeNull()
+  })
+
+  // Run session convention: under a row's Run now button, each session the last run started
+  // that has a directory reads as `cd <directory> && claude --resume <session_id>` in a
+  // <code>, followed by a "Resume session <name>" button that copies that same command.
+  it("shows the command that opens the session a running run started, and copies it", async () => {
+    const user = userEvent.setup()
+    const directory = "/home/brendon/Documents/work/Jobs/avantos/code/worktrees/0_main"
+    const command = `cd ${directory} && claude --resume sess-run-1`
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automation_runs: {
+            ticket_brief: null,
+            pr_triage: makeAutomationRun({
+              sessions: [{ session_id: "sess-run-1", name: "calm-heron", directory }],
+            }),
+            explain_diff: null,
+          },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const row = await automationRow("PR comment triage")
+    const shown = within(row).getByText(command)
+    expect(shown.tagName).toBe("CODE")
+
+    await user.click(within(row).getByRole("button", { name: "Resume session calm-heron" }))
+    expect(await navigator.clipboard.readText()).toBe(command)
+    // The other rows' runs have not started a session.
+    expect(await automationRow("Ticket brief")).not.toHaveTextContent(/claude --resume/)
+  })
+
+  it("shows no command until the worker has started a session, then shows it on the next poll", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const row = await automationRow("Ticket brief")
+    await user.click(within(row).getByRole("button", { name: "Run Ticket brief now" }))
+    await waitFor(() =>
+      expect(within(row).getByRole("button", { name: "Run Ticket brief now" })).toBeDisabled(),
+    )
+    expect(row).not.toHaveTextContent(/claude --resume/)
+    expect(within(row).queryByRole("button", { name: /resume session/i })).toBeNull()
+
+    ticket.startRunSession("ticket_brief", {
+      session_id: "sess-brief-1",
+      name: "brave-otter",
+      directory: "/home/dev/app",
+    })
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+
+    expect(
+      await within(row).findByText("cd /home/dev/app && claude --resume sess-brief-1"),
+    ).toBeInTheDocument()
+
+    // The command stays once the run has ended: the transcript is how its work is read.
+    ticket.finishRun("ticket_brief", { summary: "1 brief" })
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+    await waitFor(() => expect(row).toHaveTextContent(/last run .* · 1 brief/i))
+    expect(within(row).getByText("cd /home/dev/app && claude --resume sess-brief-1")).toBeVisible()
+  })
+
+  it("shows no command for a run that ended without starting a session", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automation_runs: {
+            ticket_brief: null,
+            pr_triage: makeAutomationRun({
+              status: "finished",
+              finished_at: "2026-09-13T12:05:00Z",
+              summary: "nothing to triage",
+              sessions: [],
+            }),
+            explain_diff: null,
+          },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const row = await automationRow("PR comment triage")
+    expect(row).toHaveTextContent(/last run .* · nothing to triage/i)
+    expect(row).not.toHaveTextContent(/claude --resume/)
+    expect(within(row).queryByRole("button", { name: /resume session/i })).toBeNull()
+  })
+
+  it("shows one command per session of a finished run, skipping a session with no directory", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          automation_runs: {
+            ticket_brief: null,
+            pr_triage: null,
+            explain_diff: makeAutomationRun({
+              status: "finished",
+              finished_at: "2026-09-13T12:05:00Z",
+              sessions: [
+                { session_id: "sess-pr-41", name: "cool-willow", directory: "/home/dev/wt-41" },
+                { session_id: "sess-nowhere", name: "lost-lark", directory: null },
+                { session_id: "sess-pr-42", name: "brave-otter", directory: "/home/dev/wt-42" },
+              ],
+            }),
+          },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const row = await automationRow("Diff explanations")
+    const commands = within(row)
+      .getAllByText(/claude --resume/)
+      .map((element) => element.textContent)
+    expect(commands).toEqual([
+      "cd /home/dev/wt-41 && claude --resume sess-pr-41",
+      "cd /home/dev/wt-42 && claude --resume sess-pr-42",
+    ])
+    expect(within(row).getByRole("button", { name: "Resume session cool-willow" })).toBeVisible()
+    expect(within(row).getByRole("button", { name: "Resume session brave-otter" })).toBeVisible()
+    expect(within(row).queryByRole("button", { name: "Resume session lost-lark" })).toBeNull()
+    expect(row).not.toHaveTextContent("sess-nowhere")
+  })
+
+  it("shows the backend's reason when a run is refused, and nothing starts", async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }), {
+      refuseRun: () => "This ticket has no open pull request to triage.",
+    })
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const row = await automationRow("PR comment triage")
+    await user.click(within(row).getByRole("button", { name: "Run PR comment triage now" }))
+
+    expect(await within(row).findByRole("alert")).toHaveTextContent(
+      "This ticket has no open pull request to triage.",
+    )
+    expect(ticket.runRequests).toEqual(["pr_triage"])
+    expect(within(row).getByRole("button", { name: "Run PR comment triage now" })).toBeEnabled()
+    expect(within(row).getByRole("button", { name: "Run PR comment triage now" })).toHaveTextContent(
+      "Run now",
+    )
+  })
+
+  it("links the ticket's latest diff explanation, with when it ran and on which commit", async () => {
+    const headSha = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
+    const pullRequestUrl = "https://github.com/mosaic-avantos/avantos/pull/42"
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          latest_explanation: {
+            pull_request_id: 101,
+            pull_request_number: 42,
+            pull_request_url: pullRequestUrl,
+            head_sha: headSha,
+            explained_at: "2026-09-13T12:05:00Z",
+          },
+        }),
+      ),
+    )
+    renderDetail(7)
+
+    const row = await automationRow("Diff explanations")
+    const view = within(row).getByRole("link", { name: /view latest explanation/i })
+    expect(view).toHaveAttribute("href", "/api/tickets/7/explanation")
+    expect(view).toHaveAttribute("target", "_blank")
+    expect(view.getAttribute("rel")).toMatch(/\bnoopener\b/)
+
+    const commit = within(row).getByRole("link", { name: "0f1e2d3" })
+    expect(commit).toHaveAttribute("href", `${pullRequestUrl}/commits/${headSha}`)
+    const ran = within(row).getByText(/^ran /i)
+    expect(ran).toHaveTextContent(/ran .* on commit 0f1e2d3 of PR #42/i)
+    expect(ran.querySelector("time")).toHaveAttribute("datetime", "2026-09-13T12:05:00Z")
+    // Only the explain-diff row has it.
+    expect(
+      within(await automationRow("Ticket brief")).queryByRole("link", { name: /explanation/i }),
+    ).toBeNull()
+  })
+})
+

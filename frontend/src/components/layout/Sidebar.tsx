@@ -1,9 +1,18 @@
 import { useState } from "react"
-import { Bell, PanelLeftClose, PanelLeftOpen, SquareTerminal, Ticket } from "lucide-react"
+import {
+  Bell,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  SquareTerminal,
+  Sun,
+  Ticket,
+} from "lucide-react"
 import { NavLink } from "react-router-dom"
 import { useAlertsSummary } from "@/api/hooks/alerts"
 import { useTicketsSummary } from "@/api/hooks/tickets"
 import { Button } from "@/components/ui/button"
+import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
 /** Which count a nav item's badge shows, if any. */
@@ -59,9 +68,13 @@ export function Sidebar() {
   const { data: alertsSummary } = useAlertsSummary()
   const counts: Record<BadgeKind, number> = {
     needs_human_eyes: summary?.needs_human_eyes_count ?? 0,
-    alerts: alertsSummary?.undismissed_count ?? 0,
+    alerts: alertsSummary?.unviewed_count ?? 0,
   }
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose
+  const { theme, toggleTheme } = useTheme()
+  // The button names the mode it switches to, not the one that is on.
+  const themeLabel = theme === "dark" ? "Light mode" : "Dark mode"
+  const ThemeIcon = theme === "dark" ? Sun : Moon
 
   return (
     <aside
@@ -118,6 +131,23 @@ export function Sidebar() {
           </NavLink>
         ))}
       </nav>
+      <div className="mt-auto p-2">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={`Switch to ${themeLabel.toLowerCase()}`}
+          title={collapsed ? themeLabel : undefined}
+          className={cn(
+            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium transition-colors outline-none",
+            "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            "focus-visible:ring-2 focus-visible:ring-sidebar-ring",
+            collapsed && "justify-center",
+          )}
+        >
+          <ThemeIcon aria-hidden="true" className="size-4 shrink-0" />
+          {!collapsed && <span>{themeLabel}</span>}
+        </button>
+      </div>
     </aside>
   )
 }

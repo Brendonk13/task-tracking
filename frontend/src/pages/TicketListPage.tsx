@@ -1,20 +1,14 @@
 import { TriangleAlert } from "lucide-react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import { useTickets, type TicketAutomations, type TicketListQuery } from "@/api/hooks/tickets"
+import { ImportTicket } from "@/components/tickets/ImportTicket"
 import { StatusFilter } from "@/components/tickets/StatusFilter"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
 import { Badge } from "@/components/ui/badge"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
 import { automationsOff } from "@/lib/automations"
+import { formatRelativeTime } from "@/lib/time"
 import { cn } from "@/lib/utils"
 
 type SortField = NonNullable<TicketListQuery["sort"]>
@@ -29,7 +23,7 @@ function isSortField(value: string | null): value is SortField {
   return sortOptions.some((option) => option.value === value)
 }
 
-/** Marks a row the cron partly skips; everything on shows nothing. */
+/** Marks a card the cron partly skips; everything on shows nothing. */
 function AutomationsOffBadge({ automations }: { automations: TicketAutomations }) {
   const off = automationsOff(automations)
   if (off.length === 0) return null
@@ -37,7 +31,7 @@ function AutomationsOffBadge({ automations }: { automations: TicketAutomations }
     <Badge
       variant="outline"
       title={`Off: ${off.join(", ")}`}
-      className="ml-2 font-normal text-muted-foreground"
+      className="font-normal text-muted-foreground"
     >
       automations off
     </Badge>
@@ -94,38 +88,41 @@ export function TicketListPage() {
         <h1 id="tickets-heading" className="text-2xl font-semibold tracking-tight">
           Tickets
         </h1>
-        <div role="group" aria-label="Ticket filters" className="flex flex-wrap items-center gap-4">
-          <StatusFilter selected={statuses} onChange={setStatuses} />
-          <div className="flex items-center gap-2">
-            <Switch
-              id="needs-human-eyes-filter"
-              checked={needsHumanEyes}
-              onCheckedChange={setNeedsHumanEyes}
-            />
-            <Label htmlFor="needs-human-eyes-filter">Needs human eyes</Label>
+        <div className="flex flex-wrap items-center gap-4">
+          <div role="group" aria-label="Ticket filters" className="flex flex-wrap items-center gap-4">
+            <StatusFilter selected={statuses} onChange={setStatuses} />
+            <div className="flex items-center gap-2">
+              <Switch
+                id="needs-human-eyes-filter"
+                checked={needsHumanEyes}
+                onCheckedChange={setNeedsHumanEyes}
+              />
+              <Label htmlFor="needs-human-eyes-filter">Needs human eyes</Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="show-backlog-filter"
+                checked={showBacklog}
+                onCheckedChange={setShowBacklog}
+              />
+              <Label htmlFor="show-backlog-filter">Show backlog</Label>
+            </div>
+            <select
+              aria-label="Sort by"
+              value={sort}
+              onChange={(event) => {
+                if (isSortField(event.target.value)) setSort(event.target.value)
+              }}
+              className="h-8 rounded-md border border-input bg-background px-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            >
+              {sortOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
           </div>
-          <div className="flex items-center gap-2">
-            <Switch
-              id="show-backlog-filter"
-              checked={showBacklog}
-              onCheckedChange={setShowBacklog}
-            />
-            <Label htmlFor="show-backlog-filter">Show backlog</Label>
-          </div>
-          <select
-            aria-label="Sort by"
-            value={sort}
-            onChange={(event) => {
-              if (isSortField(event.target.value)) setSort(event.target.value)
-            }}
-            className="h-8 rounded-md border border-input bg-background px-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-          >
-            {sortOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          <ImportTicket />
         </div>
       </div>
 
@@ -143,57 +140,64 @@ export function TicketListPage() {
       )}
 
       {tickets && tickets.length > 0 && (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-8">
-                <span className="sr-only">Flags</span>
-              </TableHead>
-              <TableHead>Title</TableHead>
-              <TableHead className="w-28">Priority</TableHead>
-              <TableHead className="w-44">Status</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {tickets.map((ticket) => (
-              <TableRow
-                key={ticket.id}
-                onClick={() => navigate(`/tickets/${ticket.id}`)}
-                className={cn(
-                  "cursor-pointer",
-                  ticket.needs_human_eyes &&
-                    "border-l-2 border-l-destructive bg-destructive/5 hover:bg-destructive/10",
-                )}
-              >
-                <TableCell>
-                  {ticket.needs_human_eyes && (
-                    <TriangleAlert
-                      aria-label="Needs human eyes"
-                      role="img"
-                      className="size-4 text-destructive"
-                    />
+        <ul aria-label="Tickets" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {tickets.map((ticket) => {
+            const identifierId = `ticket-${ticket.id}-identifier`
+            const titleId = `ticket-${ticket.id}-title`
+            const hasIdentifier = ticket.linear_identifier !== null && ticket.linear_identifier !== ""
+            return (
+              <li key={ticket.id} className="flex">
+                <article
+                  aria-labelledby={hasIdentifier ? `${identifierId} ${titleId}` : titleId}
+                  onClick={() => navigate(`/tickets/${ticket.id}`)}
+                  className={cn(
+                    "flex w-full cursor-pointer flex-col gap-2 rounded-lg border bg-card p-4 text-card-foreground shadow-xs transition-colors hover:bg-muted/50",
+                    ticket.needs_human_eyes &&
+                      "border-l-2 border-l-destructive bg-destructive/5 hover:bg-destructive/10",
                   )}
-                </TableCell>
-                <TableCell className="font-medium">
+                >
+                  <div className="flex min-h-6 items-center gap-2">
+                    {hasIdentifier && (
+                      <span
+                        id={identifierId}
+                        className="rounded-md bg-primary/10 px-2 py-0.5 font-mono text-sm font-semibold text-primary"
+                      >
+                        {ticket.linear_identifier}
+                      </span>
+                    )}
+                    {ticket.needs_human_eyes && (
+                      <TriangleAlert
+                        aria-label="Needs human eyes"
+                        role="img"
+                        className="ml-auto size-4 shrink-0 text-destructive"
+                      />
+                    )}
+                  </div>
                   <Link
+                    id={titleId}
                     to={`/tickets/${ticket.id}`}
                     onClick={(event) => event.stopPropagation()}
-                    className="hover:underline focus-visible:underline outline-none"
+                    className="line-clamp-3 font-medium outline-none hover:underline focus-visible:underline"
                   >
                     {ticket.title}
                   </Link>
-                  <AutomationsOffBadge automations={ticket.automations} />
-                </TableCell>
-                <TableCell>
-                  <PriorityBadge priority={ticket.priority} />
-                </TableCell>
-                <TableCell>
-                  <StatusChip status={ticket.status} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+                  <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                    <PriorityBadge priority={ticket.priority} />
+                    <StatusChip status={ticket.status} />
+                    {ticket.project !== null && <Badge variant="outline">{ticket.project}</Badge>}
+                    <AutomationsOffBadge automations={ticket.automations} />
+                    <span className="text-xs text-muted-foreground">
+                      updated{" "}
+                      <time dateTime={ticket.updated_at}>
+                        {formatRelativeTime(ticket.updated_at)}
+                      </time>
+                    </span>
+                  </div>
+                </article>
+              </li>
+            )
+          })}
+        </ul>
       )}
     </section>
   )

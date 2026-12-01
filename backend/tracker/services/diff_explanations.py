@@ -28,7 +28,12 @@ from django.utils import timezone
 
 from tracker import models
 from tracker.integrations import github
-from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
+from tracker.integrations.claude_runner import (
+    LINEAR_WRITE_TOOLS,
+    ClaudeRequest,
+    ClaudeResult,
+    ClaudeRunner,
+)
 from tracker.services import automations, commit_ranges, sessions
 
 EXPLAIN_MODEL = "opus"
@@ -94,10 +99,7 @@ EXPLAIN_DISALLOWED_TOOLS = (
     "Bash(git stash:*)",
     "Bash(git rebase:*)",
     "Bash(git reset:*)",
-    "mcp__claude_ai_Linear__create_*",
-    "mcp__claude_ai_Linear__update_*",
-    "mcp__claude_ai_Linear__delete_*",
-    "mcp__claude_ai_Linear__save_*",
+    *LINEAR_WRITE_TOOLS,
 )
 """Every way an explanation run could say something on GitHub or disturb the checkout.
 
@@ -602,10 +604,14 @@ def record_range_explanation(
 def start_session(
     run: models.CronRun, pull_request: models.PullRequest, directory: str
 ) -> models.Session:
-    """The managed session row for one explanation, written before its process starts."""
+    """The managed session row for one explanation, written before its process starts.
+
+    ``directory`` is the repository's configured checkout; a pull request whose ticket
+    was pointed at its own worktree is explained from there instead.
+    """
     return sessions.create_managed_session(
         purpose=models.SessionPurpose.DIFF_EXPLANATION,
-        directory=directory,
+        directory=sessions.directory_for(pull_request.ticket, directory),
         model=EXPLAIN_MODEL,
         effort=EXPLAIN_EFFORT,
         ticket=pull_request.ticket,
@@ -638,6 +644,29 @@ def run_session(
             max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
         )
     )
+
+
+def explain_pull_request(
+    run: models.CronRun,
+    runner: ClaudeRunner,
+    pull_request: models.PullRequest,
+    directory: str,
+) -> models.Session:
+    """Run one explanation session for the commit a pull request is on now.
+
+    As with briefs and triage, the session row is written before the process is
+    started, and linked to the PR's ticket so the sessions page can say what it is for.
+    """
+    # Read before the run, because what this session explains is the commit it
+    # was pointed at; a push landing mid-run was never in front of it.
+    head_sha = pull_request.head_sha
+    session = start_session(run, pull_request, directory)
+    path = explanation_path(pull_request, session)
+    result = run_session(
+        runner, session, prompt=explain_prompt(pull_request, path), path=path
+    )
+    record_explanation(pull_request, session, result, head_sha=head_sha, asked_path=path)
+    return session
 
 
 def explain_ranges(run: models.CronRun, runner: ClaudeRunner) -> list[models.Session]:
@@ -685,9 +714,6 @@ def explain_diffs(run: models.CronRun) -> list[models.Session]:
     question to GitHub nobody can act on is wasted. It is alerted and deferred rather
     than left due, which would start an empty run every minute.
 
-    As with briefs and triage, the session row is written before the process is
-    started, and linked to the PR's ticket so the sessions page can say what it is for.
-
     Only as many sessions are started as the run's allowance permits. A PR that does
     not fit is not asked about at all, so it stays due and the next minute's run takes
     it first. The work is deferred, never dropped.
@@ -722,16 +748,67 @@ def explain_diffs(run: models.CronRun) -> list[models.Session]:
             continue
         if is_explained(pull_request):
             continue
-        # Read before the run, because what this session explains is the commit it
-        # was pointed at; a push landing mid-run was never in front of it.
-        head_sha = pull_request.head_sha
-        session = start_session(run, pull_request, directory)
-        path = explanation_path(pull_request, session)
-        result = run_session(
-            runner, session, prompt=explain_prompt(pull_request, path), path=path
-        )
-        record_explanation(
-            pull_request, session, result, head_sha=head_sha, asked_path=path
-        )
-        started.append(session)
+        started.append(explain_pull_request(run, runner, pull_request, directory))
     return started
+
+
+def explain_on_demand(run: models.CronRun) -> list[models.Session]:
+    """Explain the open pull requests of the one ticket a person asked about.
+
+    Nothing that makes the cron leave a PR alone applies, because asking was the
+    request: the ticket's explain-diff switch, whether the PR was ever given an
+    interval, and whether its head has moved since the last explanation — a person who
+    asks again wants it written again. GitHub is still asked first, so the explanation
+    is of the commit the branch is on now, and a PR merged or closed since the last
+    pass is not explained. A PR that cannot be explained says why in an alert, rather
+    than being passed over in silence.
+    """
+    ticket = run.ticket
+    if ticket is None:
+        return []
+    runner = ClaudeRunner(settings.CLAUDE_BIN)
+    client = github.GhClient()
+    now = timezone.now()
+    waiting = list(
+        ticket.pull_requests.filter(state=models.PullRequestState.OPEN).select_related(
+            "ticket"
+        )
+    )
+    started = []
+    for index, pull_request in enumerate(waiting):
+        if sessions.remaining_session_budget(run) <= 0:
+            sessions.record_allowance_spent(
+                run, ticket=ticket, left=len(waiting) - index, noun="pull request"
+            )
+            break
+        directory = settings.REPO_DIRS.get(pull_request.repo)
+        if not directory:
+            no_checkout(run, pull_request)
+            continue
+        try:
+            current = client.pr(pull_request.repo, pull_request.number)
+        except github.GitHubError as error:
+            fail_check(run, pull_request, error)
+            continue
+        refresh(pull_request, current, now)
+        if pull_request.state != models.PullRequestState.OPEN:
+            continue
+        started.append(explain_pull_request(run, runner, pull_request, directory))
+    return started
+
+
+def latest_for_ticket(ticket: models.Ticket) -> models.DiffExplanation | None:
+    """The newest explanation among a ticket's pull requests, if any has one.
+
+    An explanation is of a pull request, and a pull request is work on a ticket, so a
+    ticket's explanations are the ones its pull requests carry. Nothing is copied onto
+    the ticket: a PR a person re-links to another ticket takes its explanation with
+    it, which a second pointer could only get wrong. Newest means last written, since
+    a run replaces its PR's explanation and moves ``updated_at``.
+    """
+    return (
+        models.DiffExplanation.objects.filter(pull_request__ticket=ticket)
+        .select_related("pull_request")
+        .order_by("-updated_at", "-id")
+        .first()
+    )

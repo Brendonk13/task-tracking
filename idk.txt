@@ -70,3 +70,81 @@ my process for creating a pr:
     - run test suite not with full cpu or anything
     - run tests in browser if possible
     - generate pr description -- need a skill for this cuz the current ones suck
+
+
+
+
+Random skills:
+● These three can run as a chain: wayfinder works out what to build, to-tickets cuts it into pieces, and implement builds them. All three only run when you type them (/wayfinder and so on).
+
+  /wayfinder: planning for work too big for one session
+
+  It makes decisions, not code. When you're tempted to start building, that means the planning is done.
+
+  - The map is one issue on your tracker, labelled wayfinder:map. It has these sections:
+    - Destination: the spec, decision or change you're working toward.
+    - Notes: which skills to use and your preferences for this piece of work.
+    - Decisions so far: one line per closed ticket, with a link to it.
+    - Not yet specified: questions you can see coming but can't word clearly yet (it calls this "fog").
+    - Out of scope
+  - Tickets are child issues of the map. Each one asks a single question, sized for one ~100K-token session. The tracker's own "blocked by" links show which tickets can start now. There are fo
+    - grilling (the default): an interview with you.
+    - prototype: a rough artifact for you to react to.
+    - research: a subagent looks it up without you.
+    - task: manual setup that has to happen before a decision can be made.
+  - Two modes:
+    - Chart (you give it a loose idea): it pins down the destination, surveys the whole space, creates the map and the tickets it can already word clearly, starts research subagents, then stop
+      need a map.
+    - Work (you give it a map): it picks the first ticket that can start, assigns it to you, resolves it, posts the answer and closes the ticket. Then it updates the map and turns any fog that
+      session, except research tickets.
+
+  /to-tickets: split a plan into buildable tickets
+    - task: manual setup that has to happen before a decision can be made.
+  - Two modes:
+    - Chart (you give it a loose idea): it pins down the destination, surveys the whole space, creates the map and the tickets it can already word clearly, starts research subagents, then
+      stops. If there turns out to be no fog, it tells you that you don't need a map.
+    - Work (you give it a map): it picks the first ticket that can start, assigns it to you, resolves it, posts the answer and closes the ticket. Then it updates the map and turns any fog
+      that's now clear into new tickets. It resolves one ticket per session, except research tickets.
+
+  /to-tickets: split a plan into buildable tickets
+
+  1. It reads the plan, spec or issue you give it, or the current conversation. It may also look through the codebase so tickets use your domain terms, and it looks for cleanup work to do
+     first.
+  2. It drafts "tracer-bullet" tickets. Each one is a thin slice through every layer (schema, API, UI, tests) that you can demo on its own and that fits in one session. Each ticket lists what
+     it's blocked by.
+  3. Exception for wide refactors (e.g. renaming a column used everywhere): it uses expand, then migrate in batches, then contract, so CI stays green.
+  4. It shows you the list and asks about size, blocking links, and what to merge or split. It keeps going until you approve.
+  5. It publishes the tickets in order, blockers first:
+     - to local files at .scratch/<feature>/issues/NN-slug.md, or
+     - to GitHub or Linear with the tracker's own blocking links and a ready-for-agent label.
+
+     It avoids file paths and code snippets because they go out of date.
+
+  /implement: build from a spec or tickets
+
+  The whole skill is five lines:
+  - Use /tdd at the seams you agreed on.
+  - Run type checks and single test files often, and the full test suite once at the end.
+  - Run /code-review when done.
+  - Commit to the current branch.
+
+  Things to watch
+
+  - /implement conflicts with your CLAUDE.md. Your rule is to never run the full test suite unless you ask, and to stay within 2 CPUs. Either a CLAUDE.md rule overrides it, or you could edit
+    the skill to drop the full-suite step.
+  - It also commits automatically, which you may not want on Avantos branches.
+  - wayfinder and to-tickets need a tracker set up first with /setup-matt-pocock-skills. Without one, wayfinder uses local markdown files.
+  - Each skill also has an agents/openai.yaml, which is metadata for other agent tools and not used by Claude Code.
+
+
+need to add labels to llm sessions
+
+need to add a supporting documents tab for tickets
+
+need to add a questions verified tab for tickets
+    - I often ask the same questions over and over:
+        "how do i run this"
+        "how do i test this"
+        "what are the next steps"
+        "does X have Y property"
+

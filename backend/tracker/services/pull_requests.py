@@ -96,15 +96,15 @@ def flag_unlinked(pull_request: models.PullRequest) -> models.Alert | None:
 
     A PR nobody can place is something a person has to sort out — a ticket nobody
     raised, a typo'd branch — and it stays that way until they do. So the alert means
-    "this PR is still unlinked", not "the cron noticed again": while an undismissed one
+    "this PR is still unlinked", not "the cron noticed again": while an unhidden one
     is already standing for this PR, the pass adds nothing, and fifteen minutes of
-    cron does not bury the alerts page. Once a human dismisses it and the PR is still
+    cron does not bury the alerts page. Once a human hides it and the PR is still
     unlinked, the flag goes back up.
     """
     standing = models.Alert.objects.filter(
         kind=models.AlertKind.PR_UNLINKED,
         pull_request=pull_request,
-        dismissed_at__isnull=True,
+        hidden_at__isnull=True,
     ).exists()
     if standing:
         return None

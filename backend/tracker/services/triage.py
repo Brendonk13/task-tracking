@@ -18,8 +18,15 @@ from django.conf import settings
 from django.utils import timezone
 
 from tracker import models
-from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
+from tracker.integrations import github
+from tracker.integrations.claude_runner import (
+    LINEAR_WRITE_TOOLS,
+    ClaudeRequest,
+    ClaudeResult,
+    ClaudeRunner,
+)
 from tracker.services import automations, sessions
+from tracker.services import pull_requests as pull_request_service
 from tracker.services import tasks as task_service
 from tracker.services import tickets as ticket_service
 
@@ -92,10 +99,7 @@ TRIAGE_DISALLOWED_TOOLS = (
     "Bash(git stash:*)",
     "Bash(git rebase:*)",
     "Bash(git reset:*)",
-    "mcp__claude_ai_Linear__create_*",
-    "mcp__claude_ai_Linear__update_*",
-    "mcp__claude_ai_Linear__delete_*",
-    "mcp__claude_ai_Linear__save_*",
+    *LINEAR_WRITE_TOOLS,
 )
 """Every way a triage run could answer a reviewer or disturb the checkout.
 
@@ -641,14 +645,70 @@ def pull_requests_needing_triage():
     ]
 
 
-def triage_pull_requests(run: models.CronRun) -> list[models.Session]:
-    """Start one triage session per pull request that owes a reviewer an answer.
+def triage_pull_request(
+    run: models.CronRun,
+    runner: ClaudeRunner,
+    pull_request: models.PullRequest,
+    directory: str,
+) -> models.Session:
+    """Run one triage session for one pull request, and act on what it concluded.
 
     As with briefs, the session row is written before the process is started, so the
     sessions page never shows a ``claude`` running with nothing to explain it, and a
     crash still leaves the session behind to be found. The session is linked to the PR's
     ticket, because that is where the resulting work will land — a session that found
     its ticket only at the end could not be followed while it ran.
+
+    ``directory`` is the repository's configured checkout; the ticket's own worktree is
+    used instead when a person chose one, since the branch under review is the one
+    checked out there.
+    """
+    directory = sessions.directory_for(pull_request.ticket, directory)
+    # Read before the run, because what this session judged is what was pending when
+    # it started; a comment landing mid-run was never in front of it.
+    pending = pending_comments(pull_request)
+    session = sessions.create_managed_session(
+        purpose=models.SessionPurpose.PR_TRIAGE,
+        directory=directory,
+        model=TRIAGE_MODEL,
+        effort=TRIAGE_EFFORT,
+        ticket=pull_request.ticket,
+        cron_run=run,
+    )
+    result = runner.run(
+        ClaudeRequest(
+            prompt=triage_prompt(pull_request, analysis_path(session)),
+            cwd=directory,
+            session_id=session.session_id,
+            model=session.model,
+            effort=session.effort,
+            timeout=settings.CLAUDE_SESSION_TIMEOUT_SECONDS,
+            add_dirs=(str(triage_dir()), TRIAGE_SCRATCH_DIR),
+            json_schema=TRIAGE_SCHEMA,
+            allowed_tools=TRIAGE_ALLOWED_TOOLS,
+            disallowed_tools=TRIAGE_DISALLOWED_TOOLS,
+            append_system_prompt=TRIAGE_SYSTEM_PROMPT,
+            max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
+        )
+    )
+    if not result.ok:
+        # Nothing judged these comments, so they stay pending and the next run owes
+        # them a triage; this run is recorded only as the failure it was.
+        record_failure(pull_request, session, result)
+        return session
+    analysis = read_analysis(session, result)
+    if analysis is not None:
+        if analysis.needs_a_human:
+            create_tasks(pull_request, session, analysis)
+            hand_to_a_human(pull_request, session, analysis)
+        # Judged either way: the comments had their turn, and leaving them pending
+        # would hand the same unchanged feed to the next run forever.
+        mark_triaged(pending, session)
+    return session
+
+
+def triage_pull_requests(run: models.CronRun) -> list[models.Session]:
+    """Start one triage session per pull request that owes a reviewer an answer.
 
     A PR whose repository has no configured working copy is passed over rather than run
     somewhere guessed: a triage reads the diff, and there is no safe default checkout.
@@ -667,46 +727,63 @@ def triage_pull_requests(run: models.CronRun) -> list[models.Session]:
         directory = settings.REPO_DIRS.get(pull_request.repo)
         if not directory:
             continue
-        # Read before the run, because what this session judged is what was pending when
-        # it started; a comment landing mid-run was never in front of it.
-        pending = pending_comments(pull_request)
-        session = sessions.create_managed_session(
-            purpose=models.SessionPurpose.PR_TRIAGE,
-            directory=directory,
-            model=TRIAGE_MODEL,
-            effort=TRIAGE_EFFORT,
-            ticket=pull_request.ticket,
-            cron_run=run,
-        )
-        result = runner.run(
-            ClaudeRequest(
-                prompt=triage_prompt(pull_request, analysis_path(session)),
-                cwd=directory,
-                session_id=session.session_id,
-                model=session.model,
-                effort=session.effort,
-                timeout=settings.CLAUDE_SESSION_TIMEOUT_SECONDS,
-                add_dirs=(str(triage_dir()), TRIAGE_SCRATCH_DIR),
-                json_schema=TRIAGE_SCHEMA,
-                allowed_tools=TRIAGE_ALLOWED_TOOLS,
-                disallowed_tools=TRIAGE_DISALLOWED_TOOLS,
-                append_system_prompt=TRIAGE_SYSTEM_PROMPT,
-                max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
+        started.append(triage_pull_request(run, runner, pull_request, directory))
+    return started
+
+
+def cannot_triage(
+    run: models.CronRun, pull_request: models.PullRequest, reason: str
+) -> models.Alert:
+    """Record why a triage a person asked for could not look at one of the ticket's PRs.
+
+    The pass skips such a PR in silence, because it will be back in fifteen minutes. A
+    person who pressed a button is owed the reason, or the button did nothing and
+    never said why.
+    """
+    return models.Alert.objects.create(
+        kind=models.AlertKind.CRON_ERROR,
+        cron_run=run,
+        ticket=pull_request.ticket,
+        pull_request=pull_request,
+        message=f"Could not triage PR #{pull_request.number}: {reason}",
+    )
+
+
+def triage_on_demand(run: models.CronRun) -> list[models.Session]:
+    """Triage the open pull requests of the one ticket a person asked about.
+
+    The ticket's triage switch is not consulted: it is for what the pass does unasked,
+    and asking was the request. The comments are read from GitHub first, because the
+    stored conversation is as old as the last pass and the person asking has very
+    likely just seen a comment arrive. A PR nobody is waiting on still starts nothing —
+    a session with no comment to judge is paid for and concludes nothing — so a run
+    that started no session means every reviewer has been answered.
+    """
+    ticket = run.ticket
+    if ticket is None:
+        return []
+    runner = ClaudeRunner(settings.CLAUDE_BIN)
+    client = github.GhClient()
+    waiting = list(ticket.pull_requests.filter(state=models.PullRequestState.OPEN))
+    started = []
+    for index, pull_request in enumerate(waiting):
+        directory = settings.REPO_DIRS.get(pull_request.repo)
+        if not directory:
+            cannot_triage(
+                run, pull_request, f"REPO_DIRS has no checkout for {pull_request.repo}."
             )
-        )
-        if not result.ok:
-            # Nothing judged these comments, so they stay pending and the next run owes
-            # them a triage; this run is recorded only as the failure it was.
-            record_failure(pull_request, session, result)
-            started.append(session)
             continue
-        analysis = read_analysis(session, result)
-        if analysis is not None:
-            if analysis.needs_a_human:
-                create_tasks(pull_request, session, analysis)
-                hand_to_a_human(pull_request, session, analysis)
-            # Judged either way: the comments had their turn, and leaving them pending
-            # would hand the same unchanged feed to the next run forever.
-            mark_triaged(pending, session)
-        started.append(session)
+        try:
+            pull_request_service.store_comments(client, pull_request)
+        except github.GitHubError as error:
+            cannot_triage(run, pull_request, str(error))
+            continue
+        if not pending_comments(pull_request):
+            continue
+        if sessions.remaining_session_budget(run) <= 0:
+            sessions.record_allowance_spent(
+                run, ticket=ticket, left=len(waiting) - index, noun="pull request"
+            )
+            break
+        started.append(triage_pull_request(run, runner, pull_request, directory))
     return started

@@ -12,7 +12,15 @@ from django.conf import settings
 
 from tracker import models
 from tracker.integrations import linear
-from tracker.integrations.claude_runner import ClaudeRequest, ClaudeResult, ClaudeRunner
+from tracker.integrations.claude_runner import (
+    LINEAR_READ_TOOLS,
+    LINEAR_WRITE_TOOLS,
+    MCP_READ_TOOLS,
+    MCP_WRITE_TOOLS,
+    ClaudeRequest,
+    ClaudeResult,
+    ClaudeRunner,
+)
 from tracker.services import automations, sessions
 
 BRIEF_MODEL = "opus"
@@ -35,26 +43,29 @@ BRIEF_ALLOWED_TOOLS = (
     "Bash(ls:*)",
     "Bash(rg:*)",
     "Bash(grep:*)",
-    "mcp__claude_ai_Linear__get_*",
-    "mcp__claude_ai_Linear__list_*",
-    "mcp__claude_ai_Linear__search_*",
-    "mcp__claude_ai_Linear__extract_images",
+    "Bash(fd:*)",
+    *LINEAR_READ_TOOLS,
+    *MCP_READ_TOOLS,
 )
 """Everything a brief run is allowed to touch.
 
 Reading the ticket and the code it names is the whole job, so the list is the reading
 tools plus Linear's query side; ``Write``/``Edit`` are here because the brief itself is
 two files, and the deny list and the system prompt are what keep them pointed at the
-briefs directory.
+briefs directory. Linear's tools are named for every server Linear's MCP goes by
+(``claude_runner.LINEAR_MCP_SERVERS``): a run allowed only the name this machine does
+not have is denied the ticket it was started to read.
+
+Every other MCP server is opened whole (``claude_runner.MCP_READ_TOOLS``), because a
+ticket's background is wherever the people who wrote it left it — a Slack thread, a
+Notion page, a Datadog monitor, a LaunchDarkly flag — and the tools that change those
+are taken back out by the deny list below. ``fd`` is here because the user's own
+instructions tell every session to search with it.
 """
 
 BRIEF_DISALLOWED_TOOLS = (
-    "mcp__claude_ai_Linear__create_*",
-    "mcp__claude_ai_Linear__update_*",
-    "mcp__claude_ai_Linear__delete_*",
-    "mcp__claude_ai_Linear__save_*",
-    "mcp__claude_ai_Linear__add_*",
-    "mcp__claude_ai_Linear__archive_*",
+    *LINEAR_WRITE_TOOLS,
+    *MCP_WRITE_TOOLS,
     "Bash(git commit:*)",
     "Bash(git push:*)",
     "Bash(git checkout:*)",
@@ -70,9 +81,12 @@ rather than inlined, so that a reader can audit it against §6 at a glance.
 """
 
 BRIEF_SYSTEM_PROMPT = (
-    "Automated run from task-tracking. READ-ONLY on Linear, GitHub and Slack: "
-    "never create, update, comment on, or archive anything. "
-    "Write only under {briefs_dir}. Never write inside the repository."
+    "Automated run from task-tracking. READ-ONLY on Linear, GitHub, Slack, Notion, "
+    "Datadog and LaunchDarkly: never create, update, comment on, or archive anything. "
+    "Write only under {briefs_dir}. Never write inside the repository. "
+    "Nobody can approve a command, so keep every Bash call to one plain command: "
+    "no shell variables, no command substitution, no chains of ; or &&. "
+    "A command that needs approval is denied, not asked about."
 )
 """The same rule as the deny list, in words the model itself reads."""
 
@@ -108,7 +122,7 @@ def brief_system_prompt() -> str:
 
 
 def repo_directory() -> str:
-    """Where a brief session runs: the checkout briefs are written from."""
+    """Where a brief session runs unless its ticket was pointed at a checkout of its own."""
     return next(iter(settings.REPO_DIRS.values()))
 
 
@@ -272,13 +286,48 @@ def record_brief(
     return brief
 
 
-def write_briefs(run: models.CronRun) -> list[models.Session]:
-    """Start one brief session per ticket that needs one, and record what it produced.
+def brief_ticket(
+    run: models.CronRun, runner: ClaudeRunner, ticket: models.Ticket
+) -> models.Session:
+    """Run one brief session for one ticket, and record what it produced.
 
     The session row is written before the process is started, so the process is never
     the only record that it exists, and it is closed out as soon as that process is
     done — a session left reading ``running`` after its process died would be a lie to
     whoever is watching the sessions page.
+    """
+    directory = sessions.directory_for(ticket, repo_directory())
+    session = sessions.create_managed_session(
+        purpose=models.SessionPurpose.TICKET_BRIEF,
+        directory=directory,
+        model=BRIEF_MODEL,
+        effort=BRIEF_EFFORT,
+        ticket=ticket,
+        cron_run=run,
+    )
+    result = runner.run(
+        ClaudeRequest(
+            prompt=brief_prompt(ticket),
+            cwd=directory,
+            session_id=session.session_id,
+            model=session.model,
+            effort=session.effort,
+            timeout=settings.CLAUDE_SESSION_TIMEOUT_SECONDS,
+            permission_mode=BRIEF_PERMISSION_MODE,
+            add_dirs=(settings.BRIEFS_DIR,),
+            json_schema=BRIEF_SCHEMA,
+            allowed_tools=BRIEF_ALLOWED_TOOLS,
+            disallowed_tools=BRIEF_DISALLOWED_TOOLS,
+            append_system_prompt=brief_system_prompt(),
+            max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
+        )
+    )
+    record_brief(ticket, session, result)
+    return session
+
+
+def write_briefs(run: models.CronRun) -> list[models.Session]:
+    """Start one brief session per ticket that needs one, and record what it produced.
 
     A ticket whose brief is already on disk is adopted rather than briefed, and that
     is checked before the budget: adopting costs nothing, so a run with no sessions
@@ -289,38 +338,27 @@ def write_briefs(run: models.CronRun) -> list[models.Session]:
     on the next pass. The work is deferred, never dropped.
     """
     runner = ClaudeRunner(settings.CLAUDE_BIN)
-    directory = repo_directory()
     started = []
     for ticket in tickets_needing_brief():
         if adopt_brief_on_disk(ticket) is not None:
             continue
         if sessions.remaining_session_budget(run) <= 0:
             continue
-        session = sessions.create_managed_session(
-            purpose=models.SessionPurpose.TICKET_BRIEF,
-            directory=directory,
-            model=BRIEF_MODEL,
-            effort=BRIEF_EFFORT,
-            ticket=ticket,
-            cron_run=run,
-        )
-        result = runner.run(
-            ClaudeRequest(
-                prompt=brief_prompt(ticket),
-                cwd=directory,
-                session_id=session.session_id,
-                model=session.model,
-                effort=session.effort,
-                timeout=settings.CLAUDE_SESSION_TIMEOUT_SECONDS,
-                permission_mode=BRIEF_PERMISSION_MODE,
-                add_dirs=(settings.BRIEFS_DIR,),
-                json_schema=BRIEF_SCHEMA,
-                allowed_tools=BRIEF_ALLOWED_TOOLS,
-                disallowed_tools=BRIEF_DISALLOWED_TOOLS,
-                append_system_prompt=brief_system_prompt(),
-                max_budget_usd=settings.CLAUDE_MAX_BUDGET_USD,
-            )
-        )
-        record_brief(ticket, session, result)
-        started.append(session)
+        started.append(brief_ticket(run, runner, ticket))
     return started
+
+
+def brief_on_demand(run: models.CronRun) -> list[models.Session]:
+    """Write a fresh brief for the one ticket a person asked about.
+
+    None of what makes the cron pass a ticket over applies, because asking was the
+    request: the ticket's brief switch, the Linear column it sits in, and whether it
+    was briefed before. A brief it already has is replaced, and one lying on disk is
+    not adopted in its place — a person who wanted the old one would not have asked.
+    Only a ticket Linear never knew cannot be briefed, since the skill is handed the
+    issue's identifier; the endpoint refuses that before a run is recorded.
+    """
+    ticket = run.ticket
+    if ticket is None or not ticket.linear_identifier:
+        return []
+    return [brief_ticket(run, ClaudeRunner(settings.CLAUDE_BIN), ticket)]

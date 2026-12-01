@@ -11,6 +11,7 @@ whether it was briefing a ticket or triaging a pull request.
 """
 
 import uuid
+from pathlib import Path
 
 from django.conf import settings
 from django.utils import timezone
@@ -33,6 +34,24 @@ def unused_name() -> str:
         if not models.Session.objects.filter(name=name).exists():
             return name
     raise RuntimeError("could not generate a unique session name")
+
+
+def directory_for(ticket: models.Ticket | None, default: str) -> str:
+    """Where a session about ``ticket`` runs: the checkout chosen for it, else ``default``.
+
+    A person may point a ticket at its own worktree when importing it, and every
+    session the cron starts for that ticket — its brief, and the triage and
+    explanations of its pull requests — then runs there, on the branch the work is on.
+
+    Worktrees are deleted when the work is done, often long before the ticket's last
+    pull request comment. A chosen directory that is gone is not an error a human needs
+    paging for: the session runs in ``default``, where it would have run had nobody
+    chosen anything.
+    """
+    chosen = ticket.working_directory if ticket is not None else ""
+    if chosen and Path(chosen).is_dir():
+        return chosen
+    return default
 
 
 def create_managed_session(
@@ -165,3 +184,24 @@ def remaining_session_budget(run: models.CronRun) -> int:
     """
     spent = models.Session.objects.filter(cron_run=run).count()
     return max(settings.CRON_MAX_SESSIONS_PER_RUN - spent, 0)
+
+
+def record_allowance_spent(
+    run: models.CronRun, *, ticket: models.Ticket | None, left: int, noun: str
+) -> models.Alert:
+    """Say that a run a person asked for stopped short because its allowance ran out.
+
+    A clock-driven step leaves what does not fit for its next run, and says nothing,
+    because the next run is minutes away. A run a person asked for has no next run:
+    what it leaves is left until they press the button again, so it has to tell them.
+    """
+    return models.Alert.objects.create(
+        kind=models.AlertKind.CRON_ERROR,
+        cron_run=run,
+        ticket=ticket,
+        message=(
+            f"Left {left} {noun}{'' if left == 1 else 's'} for another run: this run "
+            f"may start {settings.CRON_MAX_SESSIONS_PER_RUN} sessions "
+            f"(CRON_MAX_SESSIONS_PER_RUN)."
+        ),
+    )

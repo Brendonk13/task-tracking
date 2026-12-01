@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from tracker import models
 from tracker.integrations import linear
-from tracker.services import linear_identifiers, tags
+from tracker.services import automations, linear_identifiers, tags
 
 IMPORTED = "imported"
 ADOPTED = "adopted"
@@ -68,8 +68,14 @@ class Importer:
             if identifier:
                 self._unlinked.setdefault(identifier.upper(), ticket)
 
-    def import_issue(self, issue: linear.LinearIssue) -> tuple[str, int]:
+    def import_issue(
+        self, issue: linear.LinearIssue, *, working_directory: str = ""
+    ) -> tuple[str, int]:
         """Bring ``issue`` in, and say how: ``imported``, ``adopted`` or ``exists``.
+
+        ``working_directory`` is the checkout a ticket born here runs its sessions in.
+        Like every other value it is born with, it is not a timeline entry, and it is
+        for a new ticket only: one adopted or already here keeps the directory it has.
 
         An import is a birth, not an edit: the ticket arrives already holding these
         values, so no ``field_change`` timeline entry is written for them. There is
@@ -126,6 +132,7 @@ class Importer:
             linear_identifier=issue.identifier,
             linear_state_name=issue.state_name,
             linear_state_type=issue.state_type,
+            working_directory=working_directory,
         )
         tags.set_tags(ticket, issue.project, issue.labels)
         announce_new_ticket(ticket)
@@ -136,7 +143,14 @@ class Importer:
         self._known[issue.id] = (ticket_id, issue.state_name, issue.state_type)
 
 
-def import_urls(client: linear.LinearClient, urls: list[str]) -> list[dict]:
+def import_urls(
+    client: linear.LinearClient,
+    urls: list[str],
+    *,
+    switches: dict[models.Automation, bool] | None = None,
+    actor: dict | None = None,
+    working_directory: str = "",
+) -> list[dict]:
     """Import the issues a person pasted as Linear URLs, one result per distinct URL.
 
     Each URL is answered on its own, so one typo does not cost the rest of the list.
@@ -144,6 +158,15 @@ def import_urls(client: linear.LinearClient, urls: list[str]) -> list[dict]:
     names an issue wants it, whatever state it is in and whoever it is assigned to. A URL pasted twice is one request, so it is answered once.
     A Linear outage is not any one URL's fault, so ``LinearError`` is left to the
     caller rather than written against whichever URL happened to be asked first.
+
+    ``switches`` are the automation switches a ticket this call creates is born with,
+    set by ``actor`` (an ``Actor`` view). They are for new tickets only: one that was
+    adopted or already existed has switches somebody may have set on purpose, and a
+    form that defaults to "all on" must not quietly turn them back on. The caller holds
+    the transaction, so the cron never sees the ticket before its switches.
+
+    ``working_directory`` is the checkout those new tickets run their sessions in,
+    already checked by the caller; blank leaves them on the configured default.
     """
     importer = Importer()
     results = []
@@ -160,7 +183,18 @@ def import_urls(client: linear.LinearClient, urls: list[str]) -> list[dict]:
                 _result(url, NOT_FOUND, message=f"Linear has no issue {identifier}.")
             )
             continue
-        outcome, ticket_id = importer.import_issue(issue)
+        outcome, ticket_id = importer.import_issue(
+            issue, working_directory=working_directory
+        )
+        if outcome == IMPORTED and switches:
+            # Through ``switch`` rather than straight onto the row, so a switch that is
+            # off from birth says who turned it off on the ticket's own timeline.
+            automations.switch(
+                models.Ticket.objects.get(id=ticket_id),
+                switches,
+                actor["session_id"],
+                actor["name"],
+            )
         results.append(_result(url, outcome, ticket_id=ticket_id))
     return results
 

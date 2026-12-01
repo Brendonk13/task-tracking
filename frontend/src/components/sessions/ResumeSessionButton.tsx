@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { Terminal } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { resumeCommand } from "@/lib/sessions"
 
 interface ResumeSessionButtonProps {
   sessionId: string
@@ -12,7 +13,7 @@ const COPIED_MS = 2000
 
 /** Copies `cd <directory> && claude --resume <sessionId>` to the clipboard. */
 export function ResumeSessionButton({ sessionId, directory, name }: ResumeSessionButtonProps) {
-  const command = `cd ${directory} && claude --resume ${sessionId}`
+  const command = resumeCommand(directory, sessionId)
   const [copiedAt, setCopiedAt] = useState<number | null>(null)
 
   useEffect(() => {

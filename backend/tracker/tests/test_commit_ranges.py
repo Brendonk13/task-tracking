@@ -5,6 +5,7 @@ import pytest
 from freezegun import freeze_time
 
 from tracker import models
+from tracker.integrations import claude_runner
 from tracker.services import diff_explanations
 from tracker.tests import fakes
 from tracker.tests.test_crons_explain_diffs import (
@@ -323,9 +324,10 @@ def test_pending_range_is_explained_by_the_minute_run_in_its_checkout_with_the_e
     assert set(call.values_after("--allowedTools")) == set(
         diff_explanations.EXPLAIN_ALLOWED_TOOLS
     )
-    assert set(call.values_after("--disallowedTools")) == set(
-        diff_explanations.EXPLAIN_DISALLOWED_TOOLS
-    )
+    assert set(call.values_after("--disallowedTools")) == {
+        *diff_explanations.EXPLAIN_DISALLOWED_TOOLS,
+        *claude_runner.LINGERING_TOOLS,
+    }
     assert str(path) in (call.arg_after("--append-system-prompt") or "")
 
     stored = models.CommitRangeExplanation.objects.get(id=row["id"])

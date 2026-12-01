@@ -65,6 +65,20 @@ CRON_MAX_SESSIONS_PER_RUN = int(os.environ.get("CRON_MAX_SESSIONS_PER_RUN", "3")
 # Scratch space for cron workers: logs and the triage analysis JSON.
 CRON_WORK_DIR = os.environ.get("CRON_WORK_DIR", str(BASE_DIR / "var"))
 
+# ---- Working directories (see README "Working directory"). A person importing a
+# ticket by hand may say which checkout its sessions run in. Unlike the cron settings
+# above these have defaults: nothing runs unattended on them, they only fill a form.
+
+# The directory whose numbered subdirectories ("0_main", "1_lint") are the git
+# worktrees the import form offers.
+WORKTREES_DIR = os.environ.get(
+    "WORKTREES_DIR", "/home/brendon/Documents/work/Jobs/avantos/code/worktrees"
+)
+# The directory the import form starts on.
+DEFAULT_WORKING_DIRECTORY = os.environ.get(
+    "DEFAULT_WORKING_DIRECTORY", os.path.join(WORKTREES_DIR, "0_main")
+)
+
 
 DEBUG = True
 

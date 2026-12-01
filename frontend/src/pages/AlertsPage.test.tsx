@@ -25,7 +25,7 @@ type CronsSummary = components["schemas"]["CronsSummary"]
 // app ("needs-help"), so "pr_triaged" reads the same on screen as it does in the API.
 //
 // Ordering convention: rows appear in exactly the order GET /api/alerts returned them; the
-// server sorts newest first (C5.6) and hides dismissed alerts, so the page never re-sorts.
+// server sorts newest first (C5.6) and splits visible from hidden, so the page never re-sorts.
 //
 // Ticket convention: an alert with a `ticket` shows a <Link to={`/tickets/${id}`}> whose
 // accessible name contains the ticket title — the only thing a person recognises it by.
@@ -151,11 +151,11 @@ describe("AlertsPage", () => {
     expect(screen.getAllByRole("button", { name: /^Resume session/ })).toHaveLength(1)
   })
 
-  // Dismiss convention: every row carries a control whose accessible name is "Dismiss"
-  // (scoped per row, so a test finds it with `within(row)`). Clicking it posts to
-  // /api/alerts/{id}/dismiss; the backend hides dismissed alerts, so the row goes away
-  // once the list is refetched — the page itself never filters.
-  it("dismiss removes the alert and requests POST /api/alerts/{id}/dismiss", async () => {
+  // Hide convention: every row in the main view carries a control whose accessible name is
+  // "Hide" (scoped per row, so a test finds it with `within(row)`). Clicking it posts to
+  // /api/alerts/{id}/hide; the backend moves the alert to the hidden list, so the row leaves
+  // the main view once the list is refetched and shows up under "Hidden".
+  it("hide moves the alert to the hidden view via POST /api/alerts/{id}/hide", async () => {
     const user = userEvent.setup()
     const requests = recordRequests()
     const unlinked = makeAlert({
@@ -175,15 +175,61 @@ describe("AlertsPage", () => {
     renderWithProviders(<AlertsPage />)
 
     const row = await screen.findByRole("row", { name: /matches no ticket/i })
-    await user.click(within(row).getByRole("button", { name: /^dismiss$/i }))
+    await user.click(within(row).getByRole("button", { name: /^hide$/i }))
 
-    // The dismissal went to this alert's own endpoint, as a POST.
-    await waitFor(() => expect(alerts.dismissRequests).toEqual([6]))
-    expect(requests).toContain("/api/alerts/6/dismiss")
+    // The hide went to this alert's own endpoint, as a POST.
+    await waitFor(() => expect(alerts.hideRequests).toEqual([6]))
+    expect(requests).toContain("/api/alerts/6/hide")
 
-    // ...and the row is gone, while the alert nobody dismissed stays.
+    // ...the row leaves the main view, while the alert nobody hid stays.
     await waitFor(() => expect(screen.queryByText(unlinked.message)).toBeNull())
     expect(screen.getByText(newTicket.message)).toBeInTheDocument()
+
+    // ...and the hidden view lists it, with no hide control of its own.
+    await user.click(screen.getByRole("button", { name: /^hidden$/i }))
+    const hiddenRow = await screen.findByRole("row", { name: /matches no ticket/i })
+    expect(within(hiddenRow).queryByRole("button", { name: /^hide$/i })).toBeNull()
+    expect(screen.queryByText(newTicket.message)).toBeNull()
+  })
+
+  it("mark all viewed keeps every alert listed, bounded by the newest id shown", async () => {
+    const user = userEvent.setup()
+    // Ids 9 and 4 out of order: the bound must be the max id, not the first row's.
+    const older = makeAlert({ id: 4, message: "CON-4 older", created_at: "2026-09-12T11:00:00Z" })
+    const newer = makeAlert({ id: 9, message: "CON-9 newer", created_at: "2026-09-11T09:00:00Z" })
+    const alerts = statefulAlerts([older, newer])
+    server.use(...alerts.handlers, http.get("/api/pull-requests", () => HttpResponse.json([])))
+    renderWithProviders(<AlertsPage />)
+
+    await screen.findByText(older.message)
+    expect(screen.getAllByRole("img", { name: "Unviewed" })).toHaveLength(2)
+    await user.click(screen.getByRole("button", { name: /mark all viewed/i }))
+
+    await waitFor(() => expect(alerts.viewAllRequests).toEqual([9]))
+    // The alerts stay on the page; they are just no longer marked unviewed.
+    await waitFor(() => expect(screen.queryAllByRole("img", { name: "Unviewed" })).toHaveLength(0))
+    expect(screen.getByText(older.message)).toBeInTheDocument()
+    expect(screen.getByText(newer.message)).toBeInTheDocument()
+    // Nothing left unviewed, so the button goes away.
+    expect(screen.queryByRole("button", { name: /mark all viewed/i })).toBeNull()
+  })
+
+  it("opens on the hidden log at ?view=hidden and asks the backend for hidden alerts", async () => {
+    const hidden = makeAlert({
+      id: 3,
+      message: "CON-3 long gone",
+      viewed_at: "2026-09-12T10:00:00Z",
+      hidden_at: "2026-09-12T10:00:00Z",
+    })
+    const visible = makeAlert({ id: 7, message: "CON-7 still here" })
+    const alerts = statefulAlerts([hidden, visible])
+    server.use(...alerts.handlers, http.get("/api/pull-requests", () => HttpResponse.json([])))
+    renderWithProviders(<AlertsPage />, { route: "/alerts?view=hidden" })
+
+    expect(await screen.findByText(hidden.message)).toBeInTheDocument()
+    expect(screen.queryByText(visible.message)).toBeNull()
+    expect(screen.getByRole("button", { name: /^hidden$/i })).toHaveAttribute("aria-pressed", "true")
+    expect(screen.queryByRole("button", { name: /mark all viewed/i })).toBeNull()
   })
 
   // Crons convention: the alerts page carries the one control that starts a cron pass, because

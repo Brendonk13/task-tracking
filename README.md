@@ -158,7 +158,7 @@ an `explain_diffs` run, every minute, that keeps explanations of marked PRs curr
    Linear identifier appears in its branch, title, or body, and that link writes a
    `field_change` entry on the ticket's timeline under the `cron` actor. A PR that matches
    no ticket raises one `pr_unlinked` alert and does not raise it again until somebody
-   dismisses it. A PR that has left the open listing is asked about by name, so its `state`
+   hides it. A PR that has left the open listing is asked about by name, so its `state`
    becomes `merged` or `closed` rather than staying a stale `open`.
 4. **Triage PR comments.** A PR with comments that are still waiting on you — not triaged,
    not written by `GITHUB_USER`, and in a thread you did not answer last — gets a headless
@@ -198,6 +198,64 @@ A switch stops only what the cron does on its own. A commit range that a person 
 on the ticket page is still explained when `explain_diff` is off, because the request
 came from a person. A PR that is not linked to a ticket has no switches, so the cron does
 every job for it.
+
+To set the switches before a ticket exists, import it with them. On the tickets page,
+"Import ticket" takes one Linear URL and shows the three checkboxes. Clear a checkbox and
+the new ticket has that switch off from the start, so no cron run does that job for it
+first. `POST /api/tickets/import` takes the same switches as `automations`.
+
+### Running an automation on demand
+
+Each automation on the ticket page has a "Run now" button. It does that one job for that
+one ticket at once, and does not wait for the cron. The switch is not checked, because a
+person asked: "Run now" works when the checkbox is clear.
+`POST /api/tickets/{id}/automations/{automation}/run` is the endpoint.
+
+| Automation | What "Run now" does |
+|---|---|
+| `ticket_brief` | Starts a `/ticket-brief` session and replaces the brief the ticket has. The Linear column is not checked, and a brief in `BRIEFS_DIR` is not adopted in its place. |
+| `pr_triage` | Reads the comments of each open PR of the ticket from GitHub again, then starts a triage session for each PR that has a comment nobody answered. |
+| `explain_diff` | Asks GitHub for the head of each open PR of the ticket, then starts an explanation session for each one. The PR does not need an interval, and a head that did not move is explained again. |
+
+The request is refused with `400` when the run has nothing to work on: a brief for a
+ticket with no Linear issue, or a triage or an explanation for a ticket with no open PR.
+
+A press records a `CronRun` of kind `on_demand` with the ticket and the automation, and a
+detached worker does it, the same as for a pass. Only one such run is in flight for each
+ticket and automation; a second press joins the first. On-demand runs do not block a
+pass, an explain-diffs run, or each other. One run can start at most
+`CRON_MAX_SESSIONS_PER_RUN` sessions; if a ticket has more open PRs than that, the run
+leaves the rest and says so.
+
+While a run is in flight the button reads "Running…" and the page reads the ticket again
+every five seconds. After the run, the row shows when it ran and what it did (`1 brief`,
+`0 triages`). If something went wrong, the row shows the message of each `cron_error`
+alert the run wrote, for example a session that timed out or a setting that is blank.
+
+The "Diff explanations" row also has a "View latest explanation" button when one of the
+ticket's PRs has an explanation. It opens the newest one, and the row shows when that
+explanation was written and which commit it explains. An explanation is stored on its
+PR, so the ticket's explanations are those of its linked PRs.
+
+### Working directory
+
+Each session that the cron starts runs in a checkout from `REPO_DIRS`. When you import a
+ticket by hand, you can give that ticket a different directory. The usual choice is the
+git worktree where the work on the ticket is done.
+
+On the tickets page, "Import ticket" shows a "Working directory" field. The field starts
+on `DEFAULT_WORKING_DIRECTORY`. The dropdown lists each subdirectory of `WORKTREES_DIR`
+that has a name starting with a number (`0_main`, `1_lint`), with the branch that is
+checked out there. Select one, or type a different path. `POST /api/tickets/import` takes
+the path as `working_directory`.
+
+The cron then runs all sessions for that ticket in the directory: the brief, and the
+triage and diff explanations of the ticket's PRs. If the directory is removed later, the
+sessions run in the `REPO_DIRS` checkout again. No alert is written, because a worktree
+is usually removed when the work is done.
+
+A ticket that the cron imports has no working directory, so its sessions run in the
+`REPO_DIRS` checkout. The ticket page shows the directory when a ticket has one.
 
 ### Explaining PR diffs
 
@@ -254,7 +312,9 @@ Claude Code and takes minutes, which is far longer than a request should be held
 the dev server autoreloads, so a run inside it would be killed half-finished the next time
 you save a file. Detaching the worker is what lets it survive that reload.
 
-Only one run of each kind runs at a time. A pass and an explain-diffs run can be in flight
+Only one run of each kind runs at a time, except on-demand runs, which are one at a time
+for each ticket and automation (`one_running_on_demand_run_per_ticket_automation`). A pass
+and an explain-diffs run can be in flight
 together, because they are different jobs on different clocks. A caller that arrives while
 a run of its kind is in flight joins it: `200` with the run already running, and no second
 worker. The check in the view is not what makes this safe — the
@@ -281,8 +341,19 @@ Everything the cron starts is read-only outside this app's own database.
   `Edit`, `MultiEdit`, `gh pr merge`/`close`, `gh api --method`/`-f`/`-F`/`--input`/`graphql`,
   and `git switch`/`stash`/`rebase`/`reset`, because they read a checkout they must not
   disturb. A diff explanation is not allowed `gh api` at all.
+- A brief session may also read the other MCP servers on this machine: Slack, Datadog,
+  Notion, LaunchDarkly and Sleeper are each allowed whole (`mcp__<server>__*`), and the
+  tools on each that change something are denied by name (`MCP_WRITE_PATTERNS` in
+  `claude_runner.py`). A write tool a server adds later under a verb that list does not
+  name is allowed until it is added, so re-read the list when a server is upgraded.
+  Plannotator is not allowed: its tools wait for a person.
+- A requirements check and a questions run write nothing but their answer. They have the
+  same deny list plus `Write`, with `gh api` denied in full, and no permission mode that
+  accepts an edit. The tracker stores each verdict against the commit it read before the
+  session started, so the session must not move the checkout.
 - The same rule is repeated in `--append-system-prompt`, in words the model reads:
-  read-only on Linear, GitHub and Slack. A brief session may write only under `BRIEFS_DIR`
+  read-only on Linear, GitHub and Slack (a brief also names Notion, Datadog and
+  LaunchDarkly). A brief session may write only under `BRIEFS_DIR`
   and never inside the repository; a triage session writes only its analysis JSON under
   `<CRON_WORK_DIR>/triage/`; a diff explanation session writes only its one HTML file under
   `<CRON_WORK_DIR>/explanations/`.
@@ -337,13 +408,61 @@ on.
 | `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person (matched ignoring case) that are not in triage, completed or canceled are the ones the cron imports. | Ticket import is skipped. |
 | `GITHUB_USER` | GitHub login whose open PRs are imported. Comments by this login count as answers, so they never become pending. | PR import and comment triage are skipped. |
 | `GITHUB_REPOS` | Repos to import from, comma separated `owner/repo`. | PR import is skipped. |
-| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps of that run's kind. |
+| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. A ticket that was imported with a working directory runs its sessions there instead (see "Working directory"). | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps of that run's kind. |
 | `BRIEFS_DIR` | Where `/ticket-brief` writes briefs, and the only directory a brief session may write to. | Briefs are skipped. |
 | `CLAUDE_BIN` | The Claude Code executable. Defaults to `claude`. | Briefs, triage and diff explanations are skipped. |
 | `CLAUDE_SESSION_TIMEOUT_SECONDS` | Wall-clock limit per spawned session. Defaults to `1800`. | Never blank; a timed-out session is recorded `failed` with a `cron_error` alert. |
 | `CLAUDE_MAX_BUDGET_USD` | `--max-budget-usd` per spawned session. Defaults to `5`. | Never blank. |
 | `CRON_MAX_SESSIONS_PER_RUN` | How many sessions one run may start, briefs and triage together; an explain-diffs run has the same allowance of its own. Defaults to `3`. | Never blank. |
 | `CRON_WORK_DIR` | Scratch space the cron owns: worker logs under `crons/`, triage analyses under `triage/`, diff explanations under `explanations/`. Defaults to `backend/var`. | Triage and diff explanations are skipped. |
+| `WORKTREES_DIR` | The directory whose numbered subdirectories are the worktrees that "Import ticket" lists (see "Working directory"). Defaults to `/home/brendon/Documents/work/Jobs/avantos/code/worktrees`. | The dropdown is empty. You can still type a path. |
+| `DEFAULT_WORKING_DIRECTORY` | The directory that the "Working directory" field starts on. Defaults to `0_main` in `WORKTREES_DIR`. | The field starts empty, and an import without a path uses the `REPO_DIRS` checkout. |
+
+## Requirements and questions
+
+A ticket has two lists that a person or a session writes. The ticket page shows each list
+and has a button for each one. The button starts one Claude Code session that works
+through the list.
+
+| List | What it holds | What its button does |
+|---|---|---|
+| Requirements | What the work must satisfy. Each one is `functional` (what the work must do) or `non_functional` (what it must be: fast, safe, observable). | "Check requirements" starts a session that gives each requirement a verdict and the evidence for it. |
+| Questions | What somebody wants to know about the ticket. | "Ask questions" starts a session that answers each question. |
+
+A verdict is one of these:
+
+| Verdict | Meaning |
+|---|---|
+| `satisfied` | The code does all of the requirement. |
+| `partial` | The code does some of it. The evidence says what is missing. |
+| `not_satisfied` | The code does none of it, or contradicts it. |
+| `unknown` | Reading the checkout cannot decide it. The evidence says what can, for example a load test. |
+
+The session runs in the ticket's working directory (see "Working directory"), or in the
+`REPO_DIRS` checkout when the ticket has none. The tracker reads `git rev-parse HEAD`
+there before it starts the session. The session judges the code as it is in that
+directory, with uncommitted changes. It is read-only: it cannot write a file, change the
+git state, or write to Linear or GitHub.
+
+Each verdict and each answer is a new row. An earlier one is not replaced, because it is
+about the code at an earlier commit. Each row stores:
+
+- the session, so the page can show `cd <directory> && claude --resume <session_id>`
+- the commit that the checkout was on (blank when the directory is not a git checkout)
+- the time that the session started. The page shows it in US Eastern time.
+
+The page shows the newest row of each requirement and question, and the earlier ones
+below it.
+
+A button press is an on-demand run (see "Running an automation on demand"): a `CronRun`
+of kind `on_demand`, a detached worker, one run in flight for each ticket and list, and
+the same "Running…" row with the run's problems. The run is refused with `400` when the
+list is empty. If the session gives no verdict on a requirement, or no answer to a
+question, the row beside the button says how many it left out.
+
+Each run asks about the full list. To change the words of a requirement or a question,
+remove it and add it again: a verdict is about the words that the session read. The
+earlier verdicts go with the removed row.
 
 ## API reference
 
@@ -369,7 +488,7 @@ through this endpoint:
 
 | Field | Values | Notes |
 |---|---|---|
-| `purpose` | `manual`, `ticket_brief`, `pr_triage`, `diff_explanation` | `manual` for every session registered through this endpoint. |
+| `purpose` | `manual`, `ticket_brief`, `pr_triage`, `diff_explanation`, `requirements_check`, `ticket_questions` | `manual` for every session registered through this endpoint. |
 | `model` | e.g. `opus`, or `null` | The model the cron launched the session with. `null` on a manual session. |
 | `effort` | e.g. `high`, or `null` | The reasoning effort it was launched with. `null` on a manual session. |
 | `status` | `running`, `finished`, `failed`, or `null` | How the spawned process ended. `null` on a manual session: nothing here watches it. |
@@ -512,12 +631,43 @@ never accepts one in a request body, so it is `null` on a ticket that was only e
 created here.
 
 `TicketDetail` is `TicketListItem` plus `description`, `parent`, `children`, `tasks`,
-`timeline`, `brief` and `pull_requests`. `parent` is `{id, title}` or `null`; `children` is
+`timeline`, `brief`, `pull_requests`, `automation_runs`, `latest_explanation`,
+`requirements`, `questions` and `check_runs`. `parent` is `{id, title}` or `null`; `children` is
 a `TicketListItem[]`, oldest first; `tasks` is a `Task[]`, oldest first (see "Tasks").
 `brief` is `{md_path, html_path}` or `null` — where a brief session wrote its two files;
 the HTML itself comes from `GET /api/tickets/{id}/brief`. `pull_requests` is the PRs linked
 to this ticket, each `{id, number, url, state}`, grouped by repo with the highest number
 first (see "Pull requests").
+
+`automation_runs` is `{ticket_brief, pr_triage, explain_diff}`: the newest on-demand run
+of each automation on this ticket, or `null` if nobody ran it by hand. A run is
+`{id, status, summary, error, problems, started_at, finished_at}`. `status` is `running`,
+`finished` or `failed`. `problems` is the message of each `cron_error` alert the run
+wrote, oldest first; a run can be `finished` and still have problems.
+
+`latest_explanation` is the newest diff explanation of the ticket's PRs, or `null`:
+`{pull_request_id, pull_request_number, pull_request_url, head_sha, explained_at}`.
+`head_sha` is the commit it explains. The HTML comes from
+`GET /api/tickets/{id}/explanation`.
+
+`requirements` is the ticket's requirements, oldest first (see "Requirements and
+questions"). Each is `{id, kind, text, created_at, checks}`. `kind` is `functional` or
+`non_functional`. `checks` is the verdicts on it, newest first, each
+`{id, verdict, evidence, commit_sha, checked_at, session}`; an empty list means nobody
+checked it. `verdict` is `satisfied`, `partial`, `not_satisfied` or `unknown`.
+
+`questions` is the ticket's questions, oldest first. Each is
+`{id, text, created_at, answers}`. `answers` is newest first, each
+`{id, answer, commit_sha, asked_at, session}`.
+
+In a check and in an answer, `session` is `{session_id, name, directory}` or `null` when
+the session row is gone. `commit_sha` is the commit the session's checkout was on, or
+`""` when the directory was not a git checkout. `checked_at` and `asked_at` are when the
+session started.
+
+`check_runs` is `{requirements, questions}`: the newest run of each list's button, or
+`null`. A run has the same shape as one in `automation_runs`.
+
 Every timeline entry has the same flat shape:
 
 ```
@@ -906,11 +1056,168 @@ curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Typ
 }
 ```
 
+#### `POST /api/tickets/{id}/automations/{automation}/run`
+
+Run one automation on the ticket now (see "Running an automation on demand").
+`automation` is `ticket_brief`, `pr_triage` or `explain_diff`. No body, no actor, and no
+timeline entry. The ticket's switch for the automation is not checked.
+
+Returns the `TicketDetail`: `202` when this call started the run, `200` when a run of that
+automation was already in flight for the ticket and the call joined it. In both cases
+`automation_runs.<automation>.status` is `running`. Read the ticket again to follow it.
+
+`400` with the reason as `detail` when there is nothing to run on: no Linear issue for a
+brief, no open pull request for a triage or an explanation. `404` for an unknown ticket,
+`422` for an unknown automation.
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/1/automations/explain_diff/run
+```
+
+```json
+{
+  "id": 1,
+  "automation_runs": {
+    "ticket_brief": null,
+    "pr_triage": null,
+    "explain_diff": {
+      "id": 31,
+      "status": "running",
+      "summary": "",
+      "error": "",
+      "problems": [],
+      "started_at": "2026-11-26T17:40:02.118Z",
+      "finished_at": null
+    }
+  },
+  "...": "..."
+}
+```
+
+#### `POST /api/tickets/{id}/requirements`
+
+Add a requirement to the ticket. Body: `kind` (`functional` or `non_functional`), `text`
+and `actor_session_id`. Writes one `field_change` timeline entry. Returns `201` with the
+`TicketDetail`.
+
+`422` for an unknown `kind` or a blank `text`. `404` for an unknown ticket, then `400` for
+an unknown actor.
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/1/requirements \
+  -H 'Content-Type: application/json' \
+  -d '{"kind": "functional", "text": "Users can sign in with SSO",
+       "actor_session_id": "human"}'
+```
+
+#### `DELETE /api/tickets/{id}/requirements/{requirement_id}`
+
+Remove a requirement and each verdict on it. The actor is a query parameter:
+`?actor_session_id=human`. Writes one `field_change` timeline entry that quotes the text.
+Returns the `TicketDetail`.
+
+`404` when the requirement is not on this ticket. `400` for an unknown actor. `422` when
+`actor_session_id` is missing. There is no endpoint to edit a requirement.
+
+```bash
+curl -s -X DELETE 'http://localhost:8000/api/tickets/1/requirements/4?actor_session_id=human'
+```
+
+#### `POST /api/tickets/{id}/questions`
+
+Add a question to the ticket. Body: `text` and `actor_session_id`. The question is not
+asked until the questions run starts. The responses are the same as for a requirement.
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/1/questions \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "Why is the retry capped at three?", "actor_session_id": "human"}'
+```
+
+#### `DELETE /api/tickets/{id}/questions/{question_id}`
+
+Remove a question and each answer to it. The actor is a query parameter, and the
+responses are the same as for a requirement.
+
+#### `POST /api/tickets/{id}/checks/{check}/run`
+
+Start a session that works through one list of the ticket (see "Requirements and
+questions"). `check` is `requirements` or `questions`. No body, no actor, and no timeline
+entry.
+
+Returns the `TicketDetail`: `202` when this call started the run, `200` when a run of
+that check was already in flight for the ticket and the call joined it. In both cases
+`check_runs.<check>.status` is `running`. Read the ticket again to follow it. When the
+run is done, each requirement has a new first item in `checks`, or each question a new
+first item in `answers`.
+
+`400` with the reason as `detail` when the list is empty. `404` for an unknown ticket,
+`422` for an unknown check.
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/1/checks/requirements/run
+```
+
+After the run:
+
+```json
+{
+  "id": 1,
+  "requirements": [
+    {
+      "id": 4,
+      "kind": "functional",
+      "text": "Users can sign in with SSO",
+      "created_at": "2026-11-29T19:02:11.004Z",
+      "checks": [
+        {
+          "id": 9,
+          "verdict": "partial",
+          "evidence": "auth/sso.py:41 handles the redirect. No test covers a denied login.",
+          "commit_sha": "9f2c1e7ab04d5c6b8a31f0e2d4c5b6a798e0f1a2",
+          "checked_at": "2026-11-29T20:42:07.512Z",
+          "session": {
+            "session_id": "0b6f4c1e-93a7-4d52-8e10-7c2a5d9f3b64",
+            "name": "cool-willow",
+            "directory": "/home/me/worktrees/3_sso"
+          }
+        }
+      ]
+    }
+  ],
+  "check_runs": {
+    "requirements": {
+      "id": 44,
+      "status": "finished",
+      "summary": "1 requirement",
+      "error": "",
+      "problems": [],
+      "started_at": "2026-11-29T20:42:07.101Z",
+      "finished_at": "2026-11-29T20:45:51.870Z"
+    },
+    "questions": null
+  },
+  "...": "..."
+}
+```
+
+#### `GET /api/tickets/{id}/explanation`
+
+The newest diff explanation among the ticket's pull requests, served as
+`text/html; charset=utf-8`. It is the same page as
+`GET /api/pull-requests/{id}/explanation` for the PR that was explained last. Like the
+brief, it is left out of the OpenAPI document. `404` when none of the ticket's PRs has an
+explanation, and when the file is no longer there.
+
+```bash
+curl -s http://localhost:8000/api/tickets/1/explanation -o explanation.html
+```
+
 #### `GET /api/tickets/{id}/brief`
 
 The HTML brief a `ticket_brief` session wrote for this ticket, served as
-`text/html; charset=utf-8` with the file's bytes as the body. This is the only endpoint
-that answers with a document instead of JSON, so it is deliberately left out of the
+`text/html; charset=utf-8` with the file's bytes as the body. This endpoint
+answers with a document instead of JSON, so it is deliberately left out of the
 OpenAPI document (`include_in_schema=False`) and out of the generated frontend client,
 which describe the JSON contract alone. The ticket page links to it; open it in a browser.
 
@@ -930,8 +1237,26 @@ to another person. The issue's state and assignee are not checked. The rules are
 ticket gets tags and a `new_ticket` alert, and a hand-made ticket with the same identifier
 is adopted.
 
-Body: `{"urls": ["https://linear.app/avantos/issue/CON-9/...", ...]}`. The response has one
-result for each different URL, in the order you sent them. A URL that you send two times
+Body: `{"urls": ["https://linear.app/avantos/issue/CON-9/...", ...]}`. Three more keys are
+optional. The first two go together:
+
+- `automations` gives the switches for the tickets that this call makes, for example
+  `{"ticket_brief": false}` (see "Excluding a ticket from an automation"). A switch that
+  you do not give stays on. The switches are set in the same transaction as the ticket, so
+  no cron run sees the ticket without them. Each switch that is off writes a `field_change`
+  entry on the timeline of the new ticket. A ticket that is `adopted` or that `exists`
+  keeps the switches it has.
+- `actor_session_id` is the actor for those timeline entries. It is necessary when
+  `automations` gives a switch (`422` without it, `400 unknown actor` for a session that is
+  not registered).
+- `working_directory` is the directory where the sessions for the new tickets run (see
+  "Working directory"). It must be an absolute path to a directory on this machine. A
+  leading `~` is expanded. If the path is not a directory, the call answers `400` and
+  Linear is not asked. If you give no path, or a blank one, the sessions run in the
+  `REPO_DIRS` checkout. A ticket that is `adopted` or that `exists` keeps the directory it
+  has. No timeline entry is written.
+
+The response has one result for each different URL, in the order you sent them. A URL that you send two times
 gets one result. Each result is `{url, outcome, ticket_id, message}`, and `outcome` is one
 of:
 
@@ -943,14 +1268,49 @@ of:
 | `invalid_url` | The URL has no `/issue/<IDENTIFIER>` in it. Linear was not asked. | `null` |
 | `not_found` | Linear has no issue with that identifier. | `null` |
 
-`400` when `LINEAR_API_KEY` is not set. `502` when Linear cannot be reached or rejects the
-request. The call then imports nothing, also for the URLs before the failure, so you can
+`400` when `LINEAR_API_KEY` is not set, or when `working_directory` is not a directory.
+`502` when Linear cannot be reached or rejects the request. The call then imports nothing, also for the URLs before the failure, so you can
 send the same list again.
 
 ```bash
 curl -s -X POST http://localhost:8000/api/tickets/import -H 'Content-Type: application/json' \
   -d '{"urls": ["https://linear.app/avantos/issue/CON-9/retry-the-webhook"]}'
 ```
+
+To import one issue and keep the cron from writing a brief for it:
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/import -H 'Content-Type: application/json' \
+  -d '{"urls": ["https://linear.app/avantos/issue/CON-9/retry-the-webhook"],
+       "automations": {"ticket_brief": false}, "actor_session_id": "human"}'
+```
+
+To import one issue and run its sessions in a worktree:
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/import -H 'Content-Type: application/json' \
+  -d '{"urls": ["https://linear.app/avantos/issue/CON-9/retry-the-webhook"],
+       "working_directory": "~/Documents/work/Jobs/avantos/code/worktrees/1_lint"}'
+```
+
+#### `GET /api/worktrees`
+
+Lists the directories that "Import ticket" offers for a working directory. The list is
+read from disk on each call, so a new worktree or a branch change shows immediately.
+
+```json
+{
+  "default_directory": "/home/brendon/Documents/work/Jobs/avantos/code/worktrees/0_main",
+  "worktrees": [
+    {"name": "0_main", "path": "/home/brendon/Documents/work/Jobs/avantos/code/worktrees/0_main", "branch": "main"},
+    {"name": "1_lint", "path": "/home/brendon/Documents/work/Jobs/avantos/code/worktrees/1_lint", "branch": "con-2825-lint"}
+  ]
+}
+```
+
+`worktrees` has each subdirectory of `WORKTREES_DIR` with a name that starts with a
+number, sorted by that number. `branch` is `null` when `HEAD` is detached or when the
+directory is not a git checkout. `default_directory` is `DEFAULT_WORKING_DIRECTORY`.
 
 ### Tasks
 
@@ -1092,11 +1452,15 @@ a title and, once the ticket has tasks, a multi-select of dependencies.
 One `CronRun` row is one run (see "Crons"). The `CronRun` shape:
 
 ```
-id, status, trigger, kind, summary, error, pid, started_at, created_at, finished_at
+id, status, trigger, kind, ticket_id, automation, summary, error, pid, started_at,
+created_at, finished_at
 ```
 
 `status` is `running`, `finished`, or `failed`. `trigger` is `api` or `command`. `kind` is
-`pass` or `explain_diffs`; an explain-diffs run's `summary` reads like `1 explanation`. `summary`
+`pass`, `explain_diffs` or `on_demand`; an explain-diffs run's `summary` reads like
+`1 explanation`. `ticket_id` and `automation` say what an `on_demand` run was asked to do,
+and are `null` for the other kinds. `automation` is an automation (`ticket_brief`,
+`pr_triage`, `explain_diff`) or a ticket check (`requirements`, `questions`). `summary`
 and `error` are `""` until there is something to say; `pid` is the detached worker's
 process id, `null` for a run started by the command in the foreground. `finished_at` is
 `null` while the run is in flight.
@@ -1195,7 +1559,7 @@ An alert is something that happened while nobody was watching and wants a person
 at it. The `Alert` shape:
 
 ```
-id, kind, message, ticket, session, pull_request, cron_run_id, dismissed_at, created_at
+id, kind, message, ticket, session, pull_request, cron_run_id, viewed_at, hidden_at, created_at
 ```
 
 `kind` is one of:
@@ -1204,7 +1568,7 @@ id, kind, message, ticket, session, pull_request, cron_run_id, dismissed_at, cre
 |---|---|
 | `new_ticket` | The import created a ticket from a Linear issue. |
 | `pr_triaged` | A triage session judged a PR's comments; its ticket is now blocked and flagged. |
-| `pr_unlinked` | A PR names no ticket this app knows. Raised once, not again until it is dismissed. |
+| `pr_unlinked` | A PR names no ticket this app knows. Raised once, not again until it is hidden. |
 | `cron_error` | A step was skipped for missing config, a step raised, a spawned session failed, or a run was abandoned by its worker. |
 
 Every link is nullable, because an alert is about the event and not about any one row.
@@ -1214,13 +1578,13 @@ that produced the alert.
 
 #### `GET /api/alerts`
 
-Alerts newest first. By default only the undismissed ones — the page is a to-do list.
-`?dismissed=true` returns the whole history instead, dismissed rows included. Nothing is
+Alerts newest first. By default the visible ones, viewed or not, so the page is also a log
+of recent notifications. `?hidden=true` returns only the hidden ones instead. Nothing is
 ever deleted.
 
 ```bash
 curl -s http://localhost:8000/api/alerts
-curl -s 'http://localhost:8000/api/alerts?dismissed=true'
+curl -s 'http://localhost:8000/api/alerts?hidden=true'
 ```
 
 ```json
@@ -1237,7 +1601,8 @@ curl -s 'http://localhost:8000/api/alerts?dismissed=true'
     },
     "pull_request": { "id": 2, "number": 123 },
     "cron_run_id": 1,
-    "dismissed_at": null,
+    "viewed_at": null,
+    "hidden_at": null,
     "created_at": "2026-09-17T09:18:41.377Z"
   },
   {
@@ -1248,7 +1613,8 @@ curl -s 'http://localhost:8000/api/alerts?dismissed=true'
     "session": null,
     "pull_request": null,
     "cron_run_id": 1,
-    "dismissed_at": null,
+    "viewed_at": null,
+    "hidden_at": null,
     "created_at": "2026-09-17T09:15:02.008Z"
   }
 ]
@@ -1256,26 +1622,35 @@ curl -s 'http://localhost:8000/api/alerts?dismissed=true'
 
 #### `GET /api/alerts/summary`
 
-How many alerts are still undismissed — the same rows the default list shows. The sidebar
-badge reads this.
+How many visible alerts nobody has viewed yet. The sidebar badge reads this.
 
 ```bash
 curl -s http://localhost:8000/api/alerts/summary
 ```
 
 ```json
-{ "undismissed_count": 2 }
+{ "unviewed_count": 2 }
 ```
 
-#### `POST /api/alerts/{id}/dismiss`
+#### `POST /api/alerts/view-all`
 
-Mark an alert handled. No body. Returns `200` with the `Alert`. Dismissing an alert that is
-already dismissed is a no-op: still `200`, and `dismissed_at` keeps the moment the first
-call wrote, so the history does not lie about when the work was done. Unknown id returns
-`404`.
+Mark every unviewed alert as viewed: the page's "Mark all viewed" button. The alerts stay
+in the list; only the badge clears. `?up_to_id=` is the newest alert on screen, so an alert
+a cron raised after the page loaded stays unviewed. Already viewed alerts keep their first
+`viewed_at`. Returns `{ "viewed_count": n }`.
 
 ```bash
-curl -s -X POST http://localhost:8000/api/alerts/4/dismiss
+curl -s -X POST 'http://localhost:8000/api/alerts/view-all?up_to_id=4'
+```
+
+#### `POST /api/alerts/{id}/hide`
+
+Move an alert to the hidden list. Hiding also marks it viewed. No body. Returns `200` with
+the `Alert`. Hiding an alert that is already hidden is a no-op: still `200`, and
+`hidden_at` keeps the moment the first call wrote. Unknown id returns `404`.
+
+```bash
+curl -s -X POST http://localhost:8000/api/alerts/4/hide
 ```
 
 ### Pull requests
@@ -1429,17 +1804,20 @@ task-tracking/
     tracker/
       models.py                 # Ticket, Tag, Status, Session, TimelineEntry, Task, TaskDependency,
                                 # TaskHistoryEntry, CronRun, Alert, TicketBrief, PullRequest,
-                                # DiffExplanation, PRComment
+                                # DiffExplanation, PRComment, Requirement, RequirementCheck,
+                                # Question, QuestionAnswer
       schemas.py                # request/response schemas (the OpenAPI source of truth)
       api/tickets.py, sessions.py, statuses.py, tasks.py, crons.py, alerts.py, pull_requests.py
       services/actors.py, tags.py, names.py, tasks.py (DAG checks), changes.py,
         tickets.py, sessions.py, crons.py, briefs.py, pull_requests.py, triage.py,
-        diff_explanations.py, automations.py (the per-ticket switches)
+        diff_explanations.py, automations.py (the per-ticket switches),
+        ticket_checks.py (requirements, questions and the sessions asked about them)
       integrations/             # the wire: linear.py, github.py, claude_runner.py, processes.py
       management/commands/run_cron.py
       migrations/               # 0007 seeds the ten built-in statuses; 0016 adds the cron models;
                                 # 0017 adds run kinds, PR last push and diff explanations;
-                                # 0020 adds the per-ticket automation switches
+                                # 0020 adds the per-ticket automation switches;
+                                # 0024 adds requirements, questions and their history
       tests/                    # pytest, HTTP through ninja's TestClient
   frontend/                     # Vite + React 19 + TypeScript + Tailwind + shadcn, managed by pnpm
     openapi.json                # exported from the backend by make gen-api (gitignored)
@@ -1450,7 +1828,9 @@ task-tracking/
       api/hooks/                # react-query hooks, one file per resource
       components/layout/        # AppShell, Sidebar (badges from /api/tickets/summary and /api/alerts/summary)
       components/tickets/       # TicketBadges, StatusFilter, TaskList, PullRequestList,
-                                # PullRequestCommits, TicketAutomations
+                                # PullRequestCommits, TicketAutomations, AutomationCheckboxes,
+                                # ImportTicket, TicketRequirements, TicketQuestions,
+                                # TicketCheckRun (their run button and meta line), RunStatus
       components/crons/         # RunCronsButton
       components/sessions/      # ResumeSessionButton
       pages/                    # TicketListPage, TicketDetailPage, SessionsPage, AlertsPage

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { X } from "lucide-react"
+import { ChevronRight, X } from "lucide-react"
 import {
   useAddQuestion,
   useRemoveQuestion,
@@ -15,9 +15,16 @@ import { Label } from "@/components/ui/label"
 /**
  * One answer, with when the session was asked, which session it was and the commit it read.
  * An answer is about the code at that commit, so the commit is what tells a reader whether it
- * may have gone stale.
+ * may have gone stale. One session answers every question of a run, so its resume command is
+ * left to the run's line at the top of the section rather than repeated on each answer.
  */
-function AnswerBody({ answer }: { answer: QuestionAnswer }) {
+function AnswerBody({
+  answer,
+  shownSessions,
+}: {
+  answer: QuestionAnswer
+  shownSessions: ReadonlySet<string>
+}) {
   return (
     <>
       <p className="text-sm text-foreground/90 whitespace-pre-wrap">{answer.answer}</p>
@@ -26,12 +33,21 @@ function AnswerBody({ answer }: { answer: QuestionAnswer }) {
         at={answer.asked_at}
         commitSha={answer.commit_sha}
         session={answer.session}
+        showResume={answer.session === null || !shownSessions.has(answer.session.session_id)}
       />
     </>
   )
 }
 
-function QuestionRow({ ticketId, question }: { ticketId: number; question: Question }) {
+function QuestionRow({
+  ticketId,
+  question,
+  shownSessions,
+}: {
+  ticketId: number
+  question: Question
+  shownSessions: ReadonlySet<string>
+}) {
   const remove = useRemoveQuestion(ticketId)
   // Newest first: the first answer is the current one, the rest are earlier askings.
   const [latest, ...earlier] = question.answers
@@ -54,23 +70,36 @@ function QuestionRow({ ticketId, question }: { ticketId: number; question: Quest
       {latest === undefined ? (
         <p className="text-sm text-muted-foreground">Not asked yet.</p>
       ) : (
-        <AnswerBody answer={latest} />
-      )}
-      {earlier.length > 0 && (
-        <details className="text-sm">
-          <summary className="cursor-pointer text-xs text-muted-foreground">
-            {earlier.length} earlier {earlier.length === 1 ? "answer" : "answers"}
+        // Closed by default: the questions are what a reader scans, an answer is opened on demand.
+        <details className="group text-sm">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-xs text-muted-foreground [&::-webkit-details-marker]:hidden">
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3.5 transition-transform group-open:rotate-90"
+            />
+            Answer
+            {earlier.length > 0 && ` · ${earlier.length} earlier`}
           </summary>
-          <ol
-            aria-label={`Earlier answers to ${question.text}`}
-            className="mt-1 flex flex-col gap-2 border-l pl-3"
-          >
-            {earlier.map((answer) => (
-              <li key={answer.id} className="flex flex-col gap-1">
-                <AnswerBody answer={answer} />
-              </li>
-            ))}
-          </ol>
+          <div className="mt-1 flex flex-col gap-1 pl-4.5">
+            <AnswerBody answer={latest} shownSessions={shownSessions} />
+            {earlier.length > 0 && (
+              <details className="text-sm">
+                <summary className="cursor-pointer text-xs text-muted-foreground">
+                  {earlier.length} earlier {earlier.length === 1 ? "answer" : "answers"}
+                </summary>
+                <ol
+                  aria-label={`Earlier answers to ${question.text}`}
+                  className="mt-1 flex flex-col gap-2 border-l pl-3"
+                >
+                  {earlier.map((answer) => (
+                    <li key={answer.id} className="flex flex-col gap-1">
+                      <AnswerBody answer={answer} shownSessions={shownSessions} />
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
+          </div>
         </details>
       )}
       {remove.isError && (
@@ -128,6 +157,12 @@ function AddQuestionForm({ ticketId }: { ticketId: number }) {
 /** What somebody wants to know about this ticket, and what a session said when it was asked. */
 export function TicketQuestions({ ticket }: { ticket: TicketDetail }) {
   const empty = ticket.questions.length === 0
+  // The sessions whose resume commands the run controls already show, beside the button.
+  const shownSessions = new Set(
+    (ticket.check_runs.questions?.sessions ?? [])
+      .filter((session) => session.directory !== null)
+      .map((session) => session.session_id),
+  )
 
   return (
     <section aria-labelledby="questions-heading" className="flex flex-col gap-2">
@@ -140,7 +175,12 @@ export function TicketQuestions({ ticket }: { ticket: TicketDetail }) {
       ) : (
         <ul aria-label="Questions" className="flex flex-col divide-y">
           {ticket.questions.map((question) => (
-            <QuestionRow key={question.id} ticketId={ticket.id} question={question} />
+            <QuestionRow
+              key={question.id}
+              ticketId={ticket.id}
+              question={question}
+              shownSessions={shownSessions}
+            />
           ))}
         </ul>
       )}

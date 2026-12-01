@@ -63,18 +63,21 @@ export function CheckRunControls({
  * Where a verdict or an answer came from: when the session was started, in Eastern time; the
  * commit its checkout was on (blank when the directory was not a git checkout, and then left
  * out); and which session it was, with the command that reopens its transcript — the place to
- * go when the short answer here is not enough.
+ * go when the short answer here is not enough. `showResume` is off when that command is already
+ * on screen (the last run's session, listed under its button), so it is not repeated per item.
  */
 export function CheckMeta({
   label,
   at,
   commitSha,
   session,
+  showResume = true,
 }: {
   label: string
   at: string
   commitSha: string
   session: Actor | null
+  showResume?: boolean
 }) {
   return (
     <div
@@ -97,7 +100,7 @@ export function CheckMeta({
           {session.name}
         </span>
       )}
-      {session !== null && session.directory !== null && (
+      {showResume && session !== null && session.directory !== null && (
         <span className="flex min-w-0 items-center gap-1">
           <code className="min-w-0 break-all font-mono select-all">
             {resumeCommand(session.directory, session.session_id)}

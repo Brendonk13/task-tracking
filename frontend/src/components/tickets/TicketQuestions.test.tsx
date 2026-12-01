@@ -16,7 +16,9 @@ import { renderWithProviders } from "@/test/render"
 // Questions convention: a "Questions" section with an "Ask questions" button at the top, then
 // a list labelled "Questions", oldest first. Each row shows the question, its latest answer (or
 // "Not asked yet."), and a meta line: "Asked <Eastern time>", "on <short sha>", the session's
-// name and its resume command. Older answers sit in a closed <details> ("N earlier answers").
+// name and its resume command (left off when the last run's session, already listed under the
+// button, gave it). Each answer sits in a closed <details> whose summary reads "Answer"; older
+// answers sit in a closed <details> inside it ("N earlier answers").
 // A "Remove question: <text>" button takes one off; a form adds one.
 
 const DIRECTORY = "/home/dev/worktrees/1_lint"
@@ -40,6 +42,11 @@ async function section() {
 
 function rowOf(text: string) {
   return screen.getByText(text).closest("li")!
+}
+
+/** Opens the row's answer, which is closed by default. */
+async function openAnswer(user: ReturnType<typeof userEvent.setup>, row: HTMLElement) {
+  await user.click(within(row).getByText(/^Answer/, { selector: "summary" }))
 }
 
 describe("TicketQuestions", () => {
@@ -95,6 +102,7 @@ describe("TicketQuestions", () => {
     )
     await section()
     const row = rowOf("Is the cron idempotent?")
+    await openAnswer(user, row)
 
     const answer = within(row).getByText(/It joins a run already going\./)
     expect(answer.textContent).toBe("Yes.\nIt joins a run already going.")
@@ -139,7 +147,32 @@ describe("TicketQuestions", () => {
     expect(meta.querySelector("code")).toBeNull()
   })
 
-  it("keeps earlier answers in a closed details", async () => {
+  it("keeps each answer closed until its summary is clicked", async () => {
+    const user = userEvent.setup()
+    renderQuestions(
+      makeTicketDetail({
+        id: 7,
+        questions: [
+          makeQuestion({
+            text: "Is the cron idempotent?",
+            answers: [makeQuestionAnswer({ answer: "Yes, it joins the run." })],
+          }),
+        ],
+      }),
+    )
+    await section()
+    const row = rowOf("Is the cron idempotent?")
+    const details = row.querySelector("details")!
+    expect(details).not.toHaveAttribute("open")
+    expect(within(row).getByText("Yes, it joins the run.")).not.toBeVisible()
+
+    await openAnswer(user, row)
+    expect(details).toHaveAttribute("open")
+    expect(within(row).getByText("Yes, it joins the run.")).toBeVisible()
+  })
+
+  it("keeps earlier answers in a closed details inside the answer", async () => {
+    const user = userEvent.setup()
     renderQuestions(
       makeTicketDetail({
         id: 7,
@@ -156,13 +189,55 @@ describe("TicketQuestions", () => {
     )
     await section()
     const row = rowOf("Is the cron idempotent?")
-    expect(within(row).getByText("Yes, now.").closest("details")).toBeNull()
+    expect(within(row).getByText(/^Answer/, { selector: "summary" })).toHaveTextContent(
+      "Answer · 1 earlier",
+    )
+    await openAnswer(user, row)
+    expect(within(row).getByText("Yes, now.")).toBeVisible()
 
-    const details = row.querySelector("details")!
-    expect(details).not.toHaveAttribute("open")
-    expect(within(details).getByText("1 earlier answer").tagName).toBe("SUMMARY")
-    expect(within(details).getByText("No, it ran twice.")).toBeInTheDocument()
-    expect(details).toHaveTextContent("Asked Nov 20, 10:00 AM EST")
+    const earlier = within(row).getByText("1 earlier answer").closest("details")!
+    expect(earlier).not.toHaveAttribute("open")
+    expect(within(earlier).getByText("No, it ran twice.")).not.toBeVisible()
+    expect(within(earlier).queryByText("Yes, now.")).toBeNull()
+    expect(earlier).toHaveTextContent("Asked Nov 20, 10:00 AM EST")
+  })
+
+  it("shows the resume command once, at the run, when the run's session gave the answers", async () => {
+    const session = { session_id: "sess-ask-7", name: "quiet-fox", directory: DIRECTORY }
+    const command = `cd ${DIRECTORY} && claude --resume sess-ask-7`
+    renderQuestions(
+      makeTicketDetail({
+        id: 7,
+        questions: [
+          makeQuestion({
+            text: "Is the cron idempotent?",
+            answers: [makeQuestionAnswer({ session })],
+          }),
+          makeQuestion({
+            text: "Which endpoint writes the timeline entry?",
+            answers: [makeQuestionAnswer({ session })],
+          }),
+        ],
+        check_runs: {
+          requirements: null,
+          questions: makeAutomationRun({
+            status: "finished",
+            finished_at: "2026-09-13T12:05:00Z",
+            sessions: [session],
+          }),
+        },
+      }),
+    )
+    const region = await section()
+    expect(within(region).getAllByText(command)).toHaveLength(1)
+    expect(within(region).getAllByRole("button", { name: "Resume session quiet-fox" })).toHaveLength(
+      1,
+    )
+    for (const text of ["Is the cron idempotent?", "Which endpoint writes the timeline entry?"]) {
+      const meta = rowOf(text).querySelector<HTMLElement>("[data-slot='check-meta']")!
+      expect(within(meta).getByText("quiet-fox")).toBeInTheDocument()
+      expect(within(meta).queryByText(command)).toBeNull()
+    }
   })
 
   it('adds a question with actor "human" and clears the box', async () => {
@@ -235,6 +310,7 @@ describe("TicketQuestions", () => {
     await waitFor(() => expect(region).toHaveTextContent(/last run .* · 1 question answered/i))
     expect(button).toBeEnabled()
     expect(button).toHaveTextContent("Ask questions")
+    await openAnswer(user, rowOf("Is the cron idempotent?"))
     expect(within(region).getByText("Yes, it joins the run.")).toBeVisible()
   })
 

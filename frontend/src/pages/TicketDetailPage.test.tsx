@@ -25,6 +25,7 @@ import {
   statefulTicketDetail,
   statusesHandler,
   ticketDetailHandler,
+  worktreesHandler,
 } from "@/test/handlers"
 import { server } from "@/test/msw"
 import { renderWithProviders } from "@/test/render"
@@ -77,10 +78,10 @@ describe("TicketDetailPage", () => {
     expect(screen.getByText("infra")).toBeInTheDocument()
   })
 
-  // Working-directory convention: a ticket whose sessions run somewhere other than the default
-  // checkout shows "Working directory" and the path, verbatim, in the header. Read-only: it is
-  // chosen at import. A blank `working_directory` (the default) shows no such line at all.
-  it("shows the working directory when the ticket has one and nothing when it is blank", async () => {
+  // Working-directory convention: the header shows "Working directory" and the path, verbatim,
+  // or "default checkout" when `working_directory` is blank. "Change working directory" opens the
+  // import form's path box and worktree select, starting on the ticket's own path.
+  it("shows the working directory, or the default checkout when it is blank", async () => {
     server.use(
       ticketDetailHandler(
         makeTicketDetail({
@@ -100,7 +101,58 @@ describe("TicketDetailPage", () => {
 
     renderDetail(8)
     await screen.findByRole("heading", { level: 1, name: "Write docs" })
-    expect(screen.queryByText(/working directory/i)).toBeNull()
+    expect(screen.getByText(/default checkout/i)).toBeInTheDocument()
+  })
+
+  it("changes the working directory to a worktree picked from the list", async () => {
+    const user = userEvent.setup()
+    const bodies: unknown[] = []
+    let ticket = makeTicketDetail({ id: 7, title: "Fix login", working_directory: "" })
+    server.use(
+      worktreesHandler(),
+      http.get("/api/tickets/7", () => HttpResponse.json(ticket)),
+      http.patch("/api/tickets/7", async ({ request }) => {
+        const body = (await request.json()) as { working_directory: string }
+        bodies.push(body)
+        ticket = { ...ticket, working_directory: body.working_directory }
+        return HttpResponse.json(ticket)
+      }),
+    )
+    renderDetail(7)
+
+    await user.click(await screen.findByRole("button", { name: "Change working directory" }))
+    const select = await screen.findByRole("combobox", { name: "Worktree" })
+    expect(within(select).getAllByRole("option")).toHaveLength(3) // Custom path + 2 worktrees
+    await user.selectOptions(select, "/home/dev/worktrees/1_lint")
+    expect(screen.getByLabelText("Working directory")).toHaveValue("/home/dev/worktrees/1_lint")
+    await user.click(screen.getByRole("button", { name: "Save working directory" }))
+
+    expect(await screen.findByText("/home/dev/worktrees/1_lint")).toBeInTheDocument()
+    expect(screen.queryByRole("combobox", { name: "Worktree" })).toBeNull()
+    expect(bodies).toEqual([
+      { working_directory: "/home/dev/worktrees/1_lint", actor_session_id: HUMAN_ACTOR.session_id },
+    ])
+  })
+
+  it("keeps the editor open with the backend's reason when the path is refused", async () => {
+    const user = userEvent.setup()
+    server.use(
+      worktreesHandler(),
+      ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login", working_directory: "" })),
+      http.patch("/api/tickets/7", () =>
+        HttpResponse.json({ detail: "/nope is not a directory on this machine." }, { status: 400 }),
+      ),
+    )
+    renderDetail(7)
+
+    await user.click(await screen.findByRole("button", { name: "Change working directory" }))
+    await user.type(screen.getByLabelText("Working directory"), "/nope")
+    await user.click(screen.getByRole("button", { name: "Save working directory" }))
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "/nope is not a directory on this machine.",
+    )
+    expect(screen.getByLabelText("Working directory")).toHaveValue("/nope")
   })
 
   // Timeline convention: <ol aria-label="Timeline"> rendered in API order (oldest first),

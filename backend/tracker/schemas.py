@@ -107,7 +107,8 @@ PATCH_NON_NULLABLE = ("title", "description", "priority", "labels")
 
 class TicketPatch(Schema):
     """A4: per-key replace; omitted keys are untouched. Only ``project`` and
-    ``linear_url`` may be cleared with an explicit ``null``."""
+    ``linear_url`` may be cleared with an explicit ``null``. ``working_directory`` is
+    cleared with a blank (or ``null``): the sessions then run in the default checkout."""
 
     title: str | None = None
     description: str | None = None
@@ -116,6 +117,8 @@ class TicketPatch(Schema):
     project: str | None = None
     labels: list[str] | None = None
     parent_id: int | None = None
+    # The checkout the ticket's sessions run in; blank means the backend's default one.
+    working_directory: str | None = None
     actor_session_id: str
 
     @field_validator("title")

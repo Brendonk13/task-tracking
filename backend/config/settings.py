@@ -85,7 +85,8 @@ except (ZoneInfoNotFoundError, ValueError) as error:
 # The directory whose numbered subdirectories ("0_main", "1_lint") are the git
 # worktrees the import form offers.
 WORKTREES_DIR = os.environ.get(
-    "WORKTREES_DIR", "/home/brendon/Documents/work/Jobs/avantos/code/worktrees"
+    "WORKTREES_DIR",
+    os.path.join(os.path.expanduser("~"), "Documents/work/Jobs/avantos/code/worktrees"),
 )
 # The directory the import form starts on.
 DEFAULT_WORKING_DIRECTORY = os.environ.get(

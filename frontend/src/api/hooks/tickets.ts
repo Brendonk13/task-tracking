@@ -142,6 +142,30 @@ export function useSetNeedsHumanEyes(id: number) {
   )
 }
 
+export type TicketPatch = components["schemas"]["TicketPatch"]
+
+/**
+ * Points the ticket's sessions at another checkout; blank means the backend's default one. A
+ * path that is not a directory on the backend's machine is refused with 400, and the error is
+ * the backend's reason, so the person can fix what they typed.
+ */
+export function useSetWorkingDirectory(id: number) {
+  return useTicketMutation(id, async (workingDirectory: string) => {
+    const response = await api.PATCH("/api/tickets/{ticket_id}", {
+      params: { path: { ticket_id: id } },
+      body: { working_directory: workingDirectory, actor_session_id: HUMAN } satisfies TicketPatch,
+    })
+    // Widened to `unknown`: the OpenAPI document declares no error response for this route.
+    const error: unknown = response.error
+    if (error !== undefined) {
+      throw new Error(
+        errorDetail(error) ?? validationMessage(error) ?? "Could not change the working directory.",
+      )
+    }
+    return response
+  })
+}
+
 export type TicketAutomations = components["schemas"]["TicketAutomations"]
 export type TicketAutomationSchedule = components["schemas"]["TicketAutomationSchedule"]
 export type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]

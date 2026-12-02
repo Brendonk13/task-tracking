@@ -1448,7 +1448,8 @@ export interface components {
         /**
          * TicketPatch
          * @description A4: per-key replace; omitted keys are untouched. Only ``project`` and
-         *     ``linear_url`` may be cleared with an explicit ``null``.
+         *     ``linear_url`` may be cleared with an explicit ``null``. ``working_directory`` is
+         *     cleared with a blank (or ``null``): the sessions then run in the default checkout.
          */
         TicketPatch: {
             /** Title */
@@ -1464,6 +1465,8 @@ export interface components {
             labels?: string[] | null;
             /** Parent Id */
             parent_id?: number | null;
+            /** Working Directory */
+            working_directory?: string | null;
             /** Actor Session Id */
             actor_session_id: string;
         };

@@ -17,6 +17,7 @@ import { TicketAutomations } from "@/components/tickets/TicketAutomations"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
 import { TicketQuestions } from "@/components/tickets/TicketQuestions"
 import { TicketRequirements } from "@/components/tickets/TicketRequirements"
+import { TicketWorkingDirectory } from "@/components/tickets/TicketWorkingDirectory"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -332,13 +333,7 @@ export function TicketDetailPage() {
             </Badge>
           ))}
         </div>
-        {/* Blank means the backend's default checkout, which is not worth a line. */}
-        {ticket.working_directory.trim() !== "" && (
-          <p className="text-xs text-muted-foreground">
-            Working directory{" "}
-            <code className="font-mono text-foreground break-all">{ticket.working_directory}</code>
-          </p>
-        )}
+        <TicketWorkingDirectory ticket={ticket} />
         {ticket.description !== "" && (
           <p className="text-sm text-foreground/90 whitespace-pre-wrap">{ticket.description}</p>
         )}

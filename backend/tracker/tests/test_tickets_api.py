@@ -289,6 +289,49 @@ def test_patch_project_and_linear_url_null_clears_them(client):
     }
 
 
+def test_patch_working_directory_sets_it_and_blank_clears_it(client, tmp_path):
+    session = register_session(client)
+    actor, name = session["session_id"], session["name"]
+    ticket_id = _create(client, actor)["id"]
+    worktree = tmp_path / "3_sso"
+    worktree.mkdir()
+
+    moved = client.patch(
+        f"/tickets/{ticket_id}",
+        json={"working_directory": f"  {worktree}  ", "actor_session_id": actor},
+    )
+
+    assert moved.status_code == 200
+    assert moved.json()["working_directory"] == str(worktree)
+
+    cleared = client.patch(
+        f"/tickets/{ticket_id}", json={"working_directory": "", "actor_session_id": actor}
+    )
+
+    assert cleared.status_code == 200
+    assert cleared.json()["working_directory"] == ""
+    assert [e["body"] for e in _field_changes(client, ticket_id)] == [
+        f"{name} changed working_directory from (none) to {worktree}",
+        f"{name} changed working_directory from {worktree} to (none)",
+    ]
+
+
+def test_patch_working_directory_that_is_not_a_directory_is_refused(client, tmp_path):
+    session = register_session(client)
+    actor = session["session_id"]
+    ticket_id = _create(client, actor)["id"]
+    missing = tmp_path / "gone"
+
+    refused = client.patch(
+        f"/tickets/{ticket_id}",
+        json={"working_directory": str(missing), "actor_session_id": actor},
+    )
+
+    assert refused.status_code == 400
+    assert _detail(client, ticket_id)["working_directory"] == ""
+    assert _field_changes(client, ticket_id) == []
+
+
 def test_patch_description_writes_entry_without_values(client):
     session = register_session(client)
     actor, name = session["session_id"], session["name"]

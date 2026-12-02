@@ -227,6 +227,9 @@ def patch_ticket(request, ticket_id: int, payload: schemas.TicketPatch):
     ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
     if "parent_id" in payload.model_fields_set:
         _validated_parent_id(payload.parent_id, ticket_id)
+    if "working_directory" in payload.model_fields_set:
+        # Checked like an import's: a session in a missing directory fails at once.
+        payload.working_directory = _working_directory(payload.working_directory)
 
     current = {
         "title": ticket.title,
@@ -236,6 +239,7 @@ def patch_ticket(request, ticket_id: int, payload: schemas.TicketPatch):
         "project": tags.project_of(ticket),
         "labels": tags.labels_of(ticket),
         "parent_id": ticket.parent_id,
+        "working_directory": ticket.working_directory,
     }
     changed_fields = []
     for field, new in payload.dict(exclude_unset=True, exclude={"actor_session_id"}).items():

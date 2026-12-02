@@ -129,4 +129,10 @@
   html {
     @apply font-sans;
     }
+  /* A native <select>'s list is drawn by the browser, and Chrome on Linux draws it white even
+     under `color-scheme: dark` while each option keeps the page's near-white text, so only
+     the highlighted row can be read. The theme's popover colours keep every row readable. */
+  option {
+    @apply bg-popover text-popover-foreground;
+    }
 }

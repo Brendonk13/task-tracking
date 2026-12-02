@@ -3,19 +3,19 @@ import json
 
 import pytest
 
-from tracker.tests.conftest import run_cron
+from tracker.tests.conftest import run_import
 from tracker.tests.fakes import fixture_json
 
 pytestmark = pytest.mark.django_db
 
 
 def test_run_cron_command_creates_a_finished_cron_run_listed_by_the_api(client, fake_processes):
-    """A run with no config set still records one finished run (§4 C1.1).
+    """An import with no config set still records one finished run (§4 C1.1).
 
     Nothing is configured, so every step is skipped, but the run itself is the
     thing under test: the command drives it (S2) and the API reports it (S1).
     """
-    run = run_cron(client, trigger="command")
+    run = run_import(client, trigger="command")
 
     assert client.get("/crons/runs").json() == [run]
     assert run["status"] == "finished"
@@ -33,7 +33,7 @@ def test_run_without_linear_api_key_raises_a_cron_error_alert_naming_the_variabl
     """
     cron_settings.LINEAR_API_KEY = ""
 
-    run = run_cron(client, trigger="command")
+    run = run_import(client, trigger="command")
 
     alerts = client.get("/alerts").json()
     assert len(alerts) == 1, alerts
@@ -54,7 +54,7 @@ def test_assigned_linear_issues_become_tickets_with_identifier_priority_url_proj
     """
     linear_transport.serve("linear/assigned_page1.json")
 
-    run_cron(client)
+    run_import(client)
 
     tickets = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
     assert sorted(tickets) == ["CON-7", "CON-8"]
@@ -99,7 +99,7 @@ def test_linear_request_carries_the_raw_api_key_and_asks_only_for_open_issues(
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
 
-    run_cron(client)
+    run_import(client)
 
     request = linear_transport.requests[0]
     assert request.headers["Authorization"] == cron_settings.LINEAR_API_KEY
@@ -134,7 +134,7 @@ def test_paginated_linear_results_are_all_imported(
     page2 = fixture_json("linear/assigned_page2.json")["data"]["issues"]
     expected = sorted(node["identifier"] for node in page1["nodes"] + page2["nodes"])
 
-    run_cron(client)
+    run_import(client)
 
     tickets = client.get("/tickets").json()
     assert sorted(t["linear_identifier"] for t in tickets) == expected
@@ -147,7 +147,7 @@ def test_paginated_linear_results_are_all_imported(
 def test_second_run_imports_nothing_new_and_raises_no_new_alerts(
     client, cron_settings, fake_processes, linear_transport
 ):
-    """The cron is safe to run every fifteen minutes (§4 C1.6).
+    """An import is safe to press again and again (§4 C1.6).
 
     The second run sees exactly the same Linear issues as the first — the wire
     repeats its last page — so it must import nothing: the same tickets, no
@@ -157,12 +157,12 @@ def test_second_run_imports_nothing_new_and_raises_no_new_alerts(
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
 
-    run_cron(client)
+    run_import(client)
     tickets_after_first_run = client.get("/tickets").json()
     alerts_after_first_run = client.get("/alerts").json()
     assert tickets_after_first_run, "the first run imported nothing to compare against"
 
-    run_cron(client)
+    run_import(client)
 
     assert client.get("/tickets").json() == tickets_after_first_run
     assert client.get("/alerts").json() == alerts_after_first_run
@@ -171,17 +171,17 @@ def test_second_run_imports_nothing_new_and_raises_no_new_alerts(
 def test_backlog_issues_are_imported_with_their_state_too(
     client, cron_settings, fake_processes, linear_transport
 ):
-    """The sweep takes every open column, the backlog included, and says which it was.
+    """The import takes every open column, the backlog included, and says which it was.
 
     Page 2's only issue sits in Linear's backlog. It must still become a ticket —
     otherwise a later move to Todo could never be noticed — and the ticket must carry
-    the column, since that is what keeps it out of the briefs and off the default list.
+    the column, since that is what keeps it off the default list.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
     issue = fixture_json("linear/assigned_page2.json")["data"]["issues"]["nodes"][0]
     assert issue["state"]["type"] == "backlog", issue["state"]
 
-    run_cron(client)
+    run_import(client)
 
     tickets = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
     ticket = tickets[issue["identifier"]]
@@ -194,7 +194,7 @@ def test_triage_and_other_peoples_issues_are_never_imported_even_if_linear_sends
 ):
     """The query's filters are checked again on what comes back.
 
-    The cron imports whatever the client returns, so a filter Linear ignored must not
+    The import takes whatever the client returns, so a filter Linear ignored must not
     fill the tracker with triage or with someone else's work. The page below holds one
     issue of each kind beside one that is ours, and only ours becomes a ticket. Our own
     address in another case is still ours: Linear keeps the case it was typed in.
@@ -212,7 +212,7 @@ def test_triage_and_other_peoples_issues_are_never_imported_even_if_linear_sends
     payload["data"]["issues"]["nodes"].append(triaged)
     linear_transport.serve_payloads(payload)
 
-    run_cron(client)
+    run_import(client)
 
     identifiers = [t["linear_identifier"] for t in client.get("/tickets").json()]
     assert identifiers == [ours["identifier"]], identifiers
@@ -223,9 +223,9 @@ def test_an_issue_that_moved_column_has_its_state_refreshed_and_nothing_else(
 ):
     """A known issue moving Backlog to Todo is noticed, without an edit on the timeline.
 
-    The first pass imports CON-9 from the backlog. The second pass sees the same issue
-    in Todo, with a new title as well. The column is Linear's fact and decides whether
-    the ticket is briefed, so it is refreshed; the title is text a human may have
+    The first import takes CON-9 from the backlog. The second sees the same issue in
+    Todo, with a new title as well. The column is Linear's fact and decides whether the
+    ticket shows on the default list, so it is refreshed; the title is text a human may have
     reworded here, so it is not. Like the import itself, the refresh is not an edit
     anybody made, so no ``field_change`` entry is written — and the other tickets,
     which did not move, are not touched at all: their ``updated_at`` stays put.
@@ -233,7 +233,7 @@ def test_an_issue_that_moved_column_has_its_state_refreshed_and_nothing_else(
     page1 = fixture_json("linear/assigned_page1.json")
     page2 = fixture_json("linear/assigned_page2.json")
     linear_transport.serve_payloads(page1, page2)
-    run_cron(client)
+    run_import(client)
     before = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
     assert before["CON-9"]["linear_state_type"] == "backlog", before["CON-9"]
 
@@ -242,7 +242,7 @@ def test_an_issue_that_moved_column_has_its_state_refreshed_and_nothing_else(
     node["state"] = {"name": "Todo", "type": "unstarted"}
     node["title"] = "A title Linear changed"
     linear_transport.serve_payloads(page1, moved)
-    run_cron(client)
+    run_import(client)
 
     after = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
     assert after["CON-9"]["linear_state_name"] == "Todo"
@@ -280,7 +280,7 @@ def test_hand_made_ticket_with_matching_identifier_is_adopted_not_duplicated(
 
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
 
-    run_cron(client)
+    run_import(client)
 
     con7 = [t for t in client.get("/tickets").json() if t["linear_url"] == linear_url]
     assert len(con7) == 1, con7
@@ -308,7 +308,7 @@ def test_each_new_ticket_raises_a_new_ticket_alert_linking_to_it(
         for node in fixture_json(name)["data"]["issues"]["nodes"]
     ]
 
-    run_cron(client)
+    run_import(client)
 
     tickets = {t["linear_identifier"]: t for t in client.get("/tickets").json()}
     alerts = [a for a in client.get("/alerts").json() if a["kind"] == "new_ticket"]
@@ -337,7 +337,7 @@ def test_linear_graphql_error_records_a_cron_error_and_the_run_still_finishes(
     linear_transport.serve("linear/error.json")
     graphql_message = fixture_json("linear/error.json")["errors"][0]["message"]
 
-    run = run_cron(client)
+    run = run_import(client)
 
     assert client.get("/tickets").json() == []
 

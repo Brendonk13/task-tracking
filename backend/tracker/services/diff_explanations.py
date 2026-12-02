@@ -1,12 +1,12 @@
-"""Diff explanations: a headless ``/explain-diff-html`` session per marked PR, kept current.
+"""Diff explanations: a headless ``/explain-diff-html`` session per pull request, kept current.
 
 A pull request that is still moving is hard to review from its diff alone: every push
 changes what there is to understand, and the explanation a person read yesterday may
-describe code that is no longer there. So a person marks the PRs they want explained,
-with how often they want them looked at, and a minute-by-minute cron asks GitHub about
-each one when it falls due. When the branch has moved since the last explanation, a
-Claude Code session writes a fresh one; when it has not, nothing is started, because an
-explanation of the same commit is the same explanation.
+describe code that is no longer there. So a person turns on a ticket's explain-diff
+schedule, and when it falls due GitHub is asked about each of the ticket's open pull
+requests. When the branch has moved since the last explanation, a Claude Code session
+writes a fresh one; when it has not, nothing is started, because an explanation of the
+same commit is the same explanation.
 
 The session runs in the working copy configured for that PR's repository, because the
 skill explains a change against the code around it, and the wrong checkout explains the
@@ -14,13 +14,11 @@ wrong system.
 
 The same run also works through the commit ranges people asked to have explained (see
 ``commit_ranges``): the same skill, the same fence, the same kind of session, pointed
-at ``git diff base..head`` instead of the whole PR. They ride on this cron rather than
-one of their own because they are the same job on the same clock — a person pressed a
-button and is waiting — and one allowance should cover every explanation session a
-minute can start.
+at ``git diff base..head`` instead of the whole PR. They ride on the minute's tick
+rather than a clock of their own because a person pressed a button and is waiting, and
+one allowance should cover every explanation session a minute can start.
 """
 
-from datetime import datetime, timedelta
 from pathlib import Path
 
 from django.conf import settings
@@ -35,6 +33,7 @@ from tracker.integrations.claude_runner import (
     ClaudeRunner,
 )
 from tracker.services import automations, commit_ranges, sessions
+from tracker.services import pull_requests as pull_request_service
 
 EXPLAIN_MODEL = "opus"
 EXPLAIN_EFFORT = "medium"
@@ -245,90 +244,40 @@ def explain_system_prompt(path: str) -> str:
     return EXPLAIN_SYSTEM_PROMPT.format(path=path)
 
 
-def is_due(pull_request: models.PullRequest, now: datetime) -> bool:
-    """Whether a marked PR's interval has run out since it was last looked at.
-
-    A PR nobody has looked at yet is due at once: switching it on is a request for an
-    explanation, not for one in ``interval`` minutes' time.
-    """
-    checked = pull_request.explain_diff_checked_at
-    if checked is None:
-        return True
-    return checked + timedelta(minutes=pull_request.explain_diff_interval_minutes) <= now
-
-
-def pull_requests_due(now: datetime) -> list[models.PullRequest]:
-    """The open PRs someone asked to have explained whose interval has run out.
-
-    Only open ones: a merged or closed PR's diff is final, and whatever explanation it
-    has already describes it. Only marked ones: the interval is how a person asks, and a
-    null interval is the answer "not this one". The arithmetic is done here rather than
-    in SQL because the interval is a column, and adding a per-row number of minutes to a
-    timestamp is not something SQLite spells the same way as anything else; the set is a
-    handful of rows a person marked by hand.
-
-    Not the PRs of a ticket whose diff explanations a person switched off: the ticket's
-    switch outranks the PR's interval. The interval and the last check are left as they
-    are, so the PR is due again as soon as the ticket is switched back on. Because this
-    is also what ``work_due`` counts, a switched-off PR starts no run at all.
-
-    The PR that has waited longest comes first — never checked, then oldest check — so
-    that when a run's allowance is spent, what is left over is what was looked at most
-    recently, and the next run starts with what this one could not reach.
-    """
-    due = [
-        pull_request
-        for pull_request in models.PullRequest.objects.filter(
-            state=models.PullRequestState.OPEN,
-            explain_diff_interval_minutes__isnull=False,
-        )
-        .exclude(automations.pull_requests_off(models.Automation.EXPLAIN_DIFF))
-        .select_related("ticket")
-        if is_due(pull_request, now)
-    ]
-    return sorted(
-        due,
-        key=lambda pull_request: (
-            pull_request.explain_diff_checked_at is not None,
-            pull_request.explain_diff_checked_at or now,
-        ),
-    )
-
-
-def defer(pull_requests: list[models.PullRequest], now: datetime) -> None:
-    """Mark these PRs checked without asking about them, so they wait out their interval.
-
-    The explain-diffs cron is hit every minute, and a PR that stays due starts a run —
-    and writes whatever alert explains why it cannot be explained — on every one of
-    those minutes. A PR that cannot be explained right now, for want of config or of a
-    checkout, is therefore asked about again when its interval says so, not before.
-    """
-    models.PullRequest.objects.filter(
-        id__in=[pull_request.id for pull_request in pull_requests]
-    ).update(explain_diff_checked_at=now)
-
-
 def pending_ranges():
     """The commit ranges waiting for a session, oldest request first.
 
-    Oldest first for the same reason as ``pull_requests_due``: when a run's allowance is
-    spent, what is left over is what was asked for most recently, so nobody's request
-    is starved by a stream of newer ones.
+    Oldest first for the same reason due schedules are taken longest overdue first: when
+    a run's allowance is spent, what is left over is what was asked for most recently,
+    so nobody's request is starved by a stream of newer ones.
     """
     return models.CommitRangeExplanation.objects.filter(
         status=models.CommitRangeExplanationStatus.PENDING
     ).select_related("pull_request", "pull_request__ticket").order_by("created_at", "id")
 
 
-def work_due(now: datetime) -> bool:
-    """Whether an explain-diffs run would have anything to do right now.
+def work_due(now) -> bool:
+    """Whether the minute's tick owes any explanation right now.
 
-    Either a marked PR's interval has run out or a person has asked for a range. A
-    pending range does not wait for any interval — asking is the request — and it does
-    not need its PR to be marked at all, nor its ticket to have diff explanations
-    switched on: that switch is for what the cron does unasked.
+    Either a ticket's explain-diff schedule has fallen due or a person has asked for a
+    range. A pending range does not wait for any schedule — asking is the request — and
+    its ticket does not need one turned on.
+
+    A range still marked ``running`` counts too. This is only asked when no scheduled
+    run is working — the tick joins one in flight before it asks, and a run asks before
+    it starts anything — so such a range belonged to a worker that died, and a run is
+    owed to close it out (``abandon_running_ranges``). Otherwise, with nothing else due,
+    it would read "Explaining…" until some unrelated schedule happened to fire.
     """
-    return bool(pull_requests_due(now)) or pending_ranges().exists()
+    return (
+        bool(automations.due(models.Automation.EXPLAIN_DIFF, now))
+        or models.CommitRangeExplanation.objects.filter(
+            status__in=[
+                models.CommitRangeExplanationStatus.PENDING,
+                models.CommitRangeExplanationStatus.RUNNING,
+            ]
+        ).exists()
+    )
 
 
 def fail_range(explanation: models.CommitRangeExplanation, error: str) -> None:
@@ -338,20 +287,20 @@ def fail_range(explanation: models.CommitRangeExplanation, error: str) -> None:
     explanation.save(update_fields=["status", "error", "updated_at"])
 
 
-def defer_due(run: models.CronRun) -> None:
-    """Stand the due work down, for a run whose explain step stood down before it began.
+def stand_down(run: models.CronRun) -> None:
+    """Settle the due work of a run whose explain step stood down before it began.
 
-    Due PRs are deferred, so they wait out their interval. Pending ranges have no
-    interval to wait out, and one left pending would start this same empty run — and
-    this same alert — every minute until the config is fixed; so they are failed with a
-    pointer to the run's alert, and asking again once it is fixed is the retry.
+    Due schedules are given their turn, so they wait for their next slot. Pending
+    ranges have no slot to wait for, and one left pending would start this same empty
+    run — and this same alert — every minute until the config is fixed; so they are
+    failed with a pointer to the run's alert, and asking again once it is fixed is the
+    retry.
     """
-    now = timezone.now()
-    defer(pull_requests_due(now), now)
+    automations.advance_due(models.Automation.EXPLAIN_DIFF)
     for explanation in pending_ranges():
         fail_range(
             explanation,
-            f"The explain-diffs run could not start sessions; see the alerts of cron run "
+            f"The run could not start explanation sessions; see the alerts of cron run "
             f"{run.id}.",
         )
 
@@ -359,7 +308,7 @@ def defer_due(run: models.CronRun) -> None:
 def abandon_running_ranges() -> list[models.CommitRangeExplanation]:
     """Fail every range still marked ``running``, before this run starts any of its own.
 
-    Explain-diffs runs are single-flight, so at the start of one no other is working:
+    Scheduled runs are single-flight, so at the start of one no other is working:
     a range that still says ``running`` belonged to a run whose worker died or was
     reaped, and nothing will ever finish it. Left alone it would show "Explaining…"
     for ever and, being neither pending nor failed, could not even be retried.
@@ -375,11 +324,11 @@ def abandon_running_ranges() -> list[models.CommitRangeExplanation]:
 
 
 def no_checkout(run: models.CronRun, pull_request: models.PullRequest) -> models.Alert:
-    """Record that a marked PR has no working copy to be explained in.
+    """Record that a pull request has no working copy to be explained in.
 
-    Marking a PR is a request a person made, so passing it over in silence would leave
-    them waiting for an explanation that can never come; the alert names the setting
-    they have to fill in.
+    Turning the schedule on is a request a person made, as pressing the button is, so
+    passing the PR over in silence would leave them waiting for an explanation that can
+    never come; the alert names the setting they have to fill in.
     """
     return models.Alert.objects.create(
         kind=models.AlertKind.CRON_ERROR,
@@ -417,34 +366,15 @@ def no_range_checkout(
     )
 
 
-def refresh(
-    pull_request: models.PullRequest, current: github.PullRequestSummary, now: datetime
-) -> models.PullRequest:
-    """Write what GitHub just said onto the row, and that it was asked.
-
-    The row is a cache of GitHub (see ``PullRequest``), so the answer is taken as it is:
-    the head that decides whether anything changed, the state that decides whether the
-    PR is still worth explaining, and the push time the ticket page shows. The check
-    itself is recorded whatever comes of it, because that is what makes the PR wait out
-    its interval again instead of being asked about every minute.
-    """
-    pull_request.head_sha = current.head_sha
-    pull_request.state = current.state
-    pull_request.last_pushed_at = current.last_pushed_at
-    pull_request.explain_diff_checked_at = now
-    pull_request.save(
-        update_fields=["head_sha", "state", "last_pushed_at", "explain_diff_checked_at"]
-    )
-    return pull_request
-
-
 def is_explained(pull_request: models.PullRequest) -> bool:
     """Whether the PR already has an explanation of the commit it is on now.
 
-    This is the idempotency of the whole cron. It runs every minute over the same
-    marked PRs, and an explanation is an expensive session, so "needs explaining" has to
-    mean "the head moved since the last explanation", not "the interval ran out". The
-    row is read fresh rather than through the reverse accessor, because a cached "no
+    This is the idempotency of the schedule. It fires again and again over the same
+    pull requests, and an explanation is an expensive session, so "needs explaining" has
+    to mean "the head moved since the last explanation", not "the slot came round". The
+    explanation remembers the commit it was written for (``DiffExplanation.head_sha``),
+    so the same code is never explained twice however often the schedule fires. The row
+    is read fresh rather than through the reverse accessor, because a cached "no
     explanation" would outlive the run that wrote one.
     """
     return models.DiffExplanation.objects.filter(
@@ -458,7 +388,7 @@ def fail_check(
     """Record that GitHub could not say what became of one PR, so the rest still run.
 
     One PR ``gh`` cannot describe — deleted, renamed, a repo access that lapsed — must
-    not cost every other marked PR its minute, so the failure is caught per PR and
+    not cost every other PR its turn, so the failure is caught per PR and
     becomes an alert naming it. The alert quotes ``gh``, because it is the only thing
     that knows what went wrong.
     """
@@ -481,7 +411,7 @@ def record_failure(
     Nothing is stored about the explanation: a run that died may have written half a
     file, and the explanation already on the PR — if any — is still the last one that
     finished. Leaving it untouched is also what makes this a retry: its ``head_sha``
-    still differs from the PR's, so the next time the PR falls due it is explained
+    still differs from the PR's, so the next time the schedule fires it is explained
     again.
     """
     return sessions.record_failure(
@@ -530,8 +460,8 @@ def record_explanation(
 
     A run that did not end cleanly produced nothing to write down, so it is recorded as
     a failure instead — and only as a failure, never as both. A run that ended cleanly
-    but left no file is closed as finished with nothing stored, so the next due check
-    tries again.
+    but left no file is closed as finished with nothing stored, so the next time the
+    schedule fires it is tried again.
     """
     if not result.ok:
         record_failure(pull_request, session, result)
@@ -564,7 +494,7 @@ def record_range_explanation(
     A dead run is recorded as a failure in the one shared way — the session reads
     ``failed`` and a ``cron_error`` carries it — and the range is failed with the same
     reason, so its button offers a retry. A run that ended cleanly but left no file is
-    different from the whole-PR case: there, the next due check tries again by itself,
+    different from the whole-PR case: there, the schedule's next slot tries again by itself,
     but a range has no next check, so it is failed too, without an alert (the session
     finished; it just had nothing to show) so that a person can ask again.
     """
@@ -672,8 +602,8 @@ def explain_pull_request(
 def explain_ranges(run: models.CronRun, runner: ClaudeRunner) -> list[models.Session]:
     """Explain the pending commit ranges, oldest request first, within the allowance.
 
-    A range needs no interval and no marked PR — asking for it was the request — only a
-    checkout of its repository. One without is failed and alerted rather than left
+    A range needs no schedule — asking for it was the request — only a checkout of its
+    repository. One without is failed and alerted rather than left
     pending, where it would start an empty run every minute. The row is marked
     ``running`` with its session before the process starts, so the UI can say
     "Explaining…" and a run that dies mid-way leaves a row ``abandon_running_ranges``
@@ -702,73 +632,30 @@ def explain_ranges(run: models.CronRun, runner: ClaudeRunner) -> list[models.Ses
     return started
 
 
-def explain_diffs(run: models.CronRun) -> list[models.Session]:
-    """Explain every marked PR whose interval ran out and whose head has moved.
+def explain_ticket(
+    run: models.CronRun,
+    ticket: models.Ticket,
+    runner: ClaudeRunner,
+    client: github.GhClient,
+    *,
+    again: bool,
+) -> tuple[list[models.Session], int]:
+    """Explain the open pull requests of one ticket, at the commit each is on now.
 
-    Each due PR is asked about by name, because the explain-diffs cron runs between
-    passes and the row may be up to fifteen minutes stale; what GitHub says now is
-    written onto the row, and the PR is marked checked whatever comes of it. A PR that
-    has since been merged or closed, or whose explanation already describes its head,
-    starts nothing. A PR whose repository has no configured working copy is passed over
-    before anything is asked, as in a triage: there is no safe default checkout, and a
-    question to GitHub nobody can act on is wasted. It is alerted and deferred rather
-    than left due, which would start an empty run every minute.
+    Returns the sessions started, and how many of the ticket's PRs were left unlooked
+    at because the run's session allowance was spent.
 
-    Only as many sessions are started as the run's allowance permits. A PR that does
-    not fit is not asked about at all, so it stays due and the next minute's run takes
-    it first. The work is deferred, never dropped.
+    GitHub is asked about each PR first, because the stored row is only as fresh as the
+    last time something asked; what it says is written onto the row. A PR merged or
+    closed since then is not explained: its diff is final, and whatever explanation it
+    has already describes it. A PR whose repository has no configured working copy, or
+    that ``gh`` cannot describe, says why in an alert and the rest still get their turn.
 
-    The commit ranges people asked for go first (``explain_ranges``), from the same
-    allowance: a range is a button somebody just pressed and is watching, where a
-    marked PR is a standing request that the next minute serves as well as this one.
+    ``again`` is the difference between the clock and a person. The clock passes over a
+    PR whose explanation already describes its head (``is_explained``), which is what
+    makes a schedule cheap to leave on. A person who asks wants it written, whether or
+    not the head has moved.
     """
-    runner = ClaudeRunner(settings.CLAUDE_BIN)
-    client = github.GhClient()
-    abandon_running_ranges()
-    started = explain_ranges(run, runner)
-    now = timezone.now()
-    for pull_request in pull_requests_due(now):
-        if sessions.remaining_session_budget(run) <= 0:
-            break
-        directory = settings.REPO_DIRS.get(pull_request.repo)
-        if not directory:
-            defer([pull_request], now)
-            no_checkout(run, pull_request)
-            continue
-        try:
-            current = client.pr(pull_request.repo, pull_request.number)
-        except github.GitHubError as error:
-            # Checked, so a PR GitHub cannot describe waits out its interval rather
-            # than raising the same alert every minute.
-            defer([pull_request], now)
-            fail_check(run, pull_request, error)
-            continue
-        refresh(pull_request, current, now)
-        if pull_request.state != models.PullRequestState.OPEN:
-            continue
-        if is_explained(pull_request):
-            continue
-        started.append(explain_pull_request(run, runner, pull_request, directory))
-    return started
-
-
-def explain_on_demand(run: models.CronRun) -> list[models.Session]:
-    """Explain the open pull requests of the one ticket a person asked about.
-
-    Nothing that makes the cron leave a PR alone applies, because asking was the
-    request: the ticket's explain-diff switch, whether the PR was ever given an
-    interval, and whether its head has moved since the last explanation — a person who
-    asks again wants it written again. GitHub is still asked first, so the explanation
-    is of the commit the branch is on now, and a PR merged or closed since the last
-    pass is not explained. A PR that cannot be explained says why in an alert, rather
-    than being passed over in silence.
-    """
-    ticket = run.ticket
-    if ticket is None:
-        return []
-    runner = ClaudeRunner(settings.CLAUDE_BIN)
-    client = github.GhClient()
-    now = timezone.now()
     waiting = list(
         ticket.pull_requests.filter(state=models.PullRequestState.OPEN).select_related(
             "ticket"
@@ -776,24 +663,82 @@ def explain_on_demand(run: models.CronRun) -> list[models.Session]:
     )
     started = []
     for index, pull_request in enumerate(waiting):
-        if sessions.remaining_session_budget(run) <= 0:
-            sessions.record_allowance_spent(
-                run, ticket=ticket, left=len(waiting) - index, noun="pull request"
-            )
-            break
         directory = settings.REPO_DIRS.get(pull_request.repo)
         if not directory:
             no_checkout(run, pull_request)
             continue
         try:
-            current = client.pr(pull_request.repo, pull_request.number)
+            pull_request_service.refresh(client, pull_request)
         except github.GitHubError as error:
             fail_check(run, pull_request, error)
             continue
-        refresh(pull_request, current, now)
         if pull_request.state != models.PullRequestState.OPEN:
             continue
+        if not again and is_explained(pull_request):
+            continue
+        if sessions.remaining_session_budget(run) <= 0:
+            return started, len(waiting) - index
         started.append(explain_pull_request(run, runner, pull_request, directory))
+    return started, 0
+
+
+def explain_scheduled(run: models.CronRun) -> list[models.Session]:
+    """Explain what the minute's tick owes: asked-for commit ranges, then due tickets.
+
+    The commit ranges people asked for go first (``explain_ranges``), from the same
+    allowance: a range is a button somebody just pressed and is watching, where a
+    schedule is a standing request that the next minute serves as well as this one.
+
+    Then each ticket whose explain-diff schedule has fallen due is looked at once and
+    waits for its next slot (``automations.advance``), whether or not anything needed
+    explaining — "the branch has not moved" is the usual answer. A ticket the run could
+    not finish because its allowance ran out is left due instead, so the next minute's
+    tick takes it up again; the PRs already explained cost it nothing, since their
+    explanations now describe their heads. The work is deferred, never dropped.
+
+    A ticket a person is having explained by hand at this moment is given its turn
+    without being looked at: two sessions over the same commit would pay twice for one
+    explanation.
+    """
+    runner = ClaudeRunner(settings.CLAUDE_BIN)
+    client = github.GhClient()
+    abandon_running_ranges()
+    started = explain_ranges(run, runner)
+    for schedule in automations.due(models.Automation.EXPLAIN_DIFF, timezone.now()):
+        if automations.running_on_demand(schedule.ticket, models.Automation.EXPLAIN_DIFF):
+            automations.advance(schedule)
+            continue
+        sessions_started, left = explain_ticket(
+            run, schedule.ticket, runner, client, again=False
+        )
+        started += sessions_started
+        if not left:
+            automations.advance(schedule)
+    return started
+
+
+def explain_on_demand(run: models.CronRun) -> list[models.Session]:
+    """Explain the open pull requests of the one ticket a person asked about.
+
+    Nothing that makes the clock leave a PR alone applies, because asking was the
+    request: the ticket's explain-diff schedule, and whether its head has moved since
+    the last explanation — a person who asks again wants it written again. Otherwise
+    this is what the schedule does (``explain_ticket``). A run a person asked for has
+    no next minute to leave work to, so PRs left over when the allowance ran out are
+    said in an alert.
+    """
+    ticket = run.ticket
+    if ticket is None:
+        return []
+    started, left = explain_ticket(
+        run,
+        ticket,
+        ClaudeRunner(settings.CLAUDE_BIN),
+        github.GhClient(),
+        again=True,
+    )
+    if left:
+        sessions.record_allowance_spent(run, ticket=ticket, left=left, noun="pull request")
     return started
 
 

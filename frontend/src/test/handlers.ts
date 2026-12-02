@@ -15,6 +15,8 @@ type NeedsHumanEyesIn = components["schemas"]["NeedsHumanEyesIn"]
 type TicketAutomations = components["schemas"]["TicketAutomations"]
 type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]
 type AutomationRun = components["schemas"]["AutomationRun"]
+type Automation = components["schemas"]["Automation"]
+type TicketAutomationSchedule = components["schemas"]["TicketAutomationSchedule"]
 type TicketImportIn = components["schemas"]["TicketImportIn"]
 type TicketImportResult = components["schemas"]["TicketImportResult"]
 type Task = components["schemas"]["Task"]
@@ -26,7 +28,6 @@ type Alert = components["schemas"]["Alert"]
 type CronRun = components["schemas"]["CronRun"]
 type CronsSummary = components["schemas"]["CronsSummary"]
 type PullRequestItem = components["schemas"]["PullRequestItem"]
-type ExplainDiffIn = components["schemas"]["ExplainDiffIn"]
 type PullRequestCommitItem = components["schemas"]["PullRequestCommitItem"]
 type CommitRangeExplanation = components["schemas"]["CommitRangeExplanation"]
 type CommitRangeExplanationIn = components["schemas"]["CommitRangeExplanationIn"]
@@ -55,6 +56,34 @@ export const BUILT_IN_STATUSES: StatusItem[] = [
 
 let nextTicketId = 1
 
+/** The expression each schedule starts with on the backend, on or off. */
+export const DEFAULT_CRON: Record<keyof TicketAutomations, string> = {
+  pr_triage: "*/10 * * * *",
+  explain_diff: "0 * * * *",
+}
+
+/**
+ * Builds one schedule. Off by default, like every schedule on a new ticket, with the default
+ * expression and no next runs; a test about one that is on passes `enabled: true` and the
+ * `next_runs` it wants shown (the backend works those out, so nothing here does).
+ */
+export function makeSchedule(
+  automation: keyof TicketAutomations,
+  overrides: Partial<TicketAutomationSchedule> = {},
+): TicketAutomationSchedule {
+  return { enabled: false, cron: DEFAULT_CRON[automation], next_runs: [], ...overrides }
+}
+
+/** Every schedule off at its default expression: what a ticket nobody has touched reads as. */
+export function makeAutomations(
+  overrides: Partial<Record<keyof TicketAutomations, Partial<TicketAutomationSchedule>>> = {},
+): TicketAutomations {
+  return {
+    pr_triage: makeSchedule("pr_triage", overrides.pr_triage),
+    explain_diff: makeSchedule("explain_diff", overrides.explain_diff),
+  }
+}
+
 /** Builds a `TicketListItem` with sensible defaults; ids auto-increment per test file. */
 export function makeTicket(overrides: Partial<TicketListItem> = {}): TicketListItem {
   const id = overrides.id ?? nextTicketId++
@@ -70,7 +99,7 @@ export function makeTicket(overrides: Partial<TicketListItem> = {}): TicketListI
     linear_identifier: null,
     linear_state_name: "",
     linear_state_type: "",
-    automations: { ticket_brief: true, pr_triage: true, explain_diff: true },
+    automations: makeAutomations(),
     parent_id: null,
     created_at: "2026-09-12T10:00:00Z",
     updated_at: "2026-09-12T10:00:00Z",
@@ -272,12 +301,18 @@ export function makeAutomationRun(overrides: Partial<AutomationRun> = {}): Autom
   }
 }
 
-/** What each automation is called in a timeline sentence, the way the backend words it. */
+/** What each schedule is called in a timeline sentence, the way the backend words it. */
 const AUTOMATION_SENTENCE_LABEL: Record<keyof TicketAutomations, string> = {
-  ticket_brief: "ticket briefs",
   pr_triage: "PR comment triage",
   explain_diff: "diff explanations",
 }
+
+/**
+ * How `statefulTicketDetail` answers a `PATCH .../automations` that set a `cron`: a reason to
+ * refuse it with 422 the way django-ninja does, or the `next_runs` the backend would now work
+ * out for the schedule. Schedules are not parsed here, any more than in the page.
+ */
+export type CronAnswer = { refuse: string } | { next_runs: string[] }
 
 /** The reserved human actor (memo A1). */
 export const HUMAN_ACTOR: Actor = { session_id: "human", name: "human", directory: null }
@@ -295,14 +330,39 @@ export function statefulTicketDetail(
   initial: TicketDetail,
   {
     refuseRun = () => undefined,
+    nextRuns,
+    answerCron = () => undefined,
   }: {
     /** A reason to answer `POST .../automations/:automation/run` with a 400 instead of a run. */
-    refuseRun?: (automation: keyof TicketAutomations) => string | undefined
+    refuseRun?: (automation: Automation) => string | undefined
+    /**
+     * The `next_runs` a schedule has once it is on: on the PATCH that turns it on, and on
+     * every later GET while it stays on (the test can change what this returns between
+     * reads, the way the backend's answer moves on as the clock passes a run). Defaults to
+     * none, for a test that does not look at them.
+     */
+    nextRuns?: (automation: keyof TicketAutomations, cron: string) => string[]
+    /** How to answer a PATCH that sets `cron`; by default it is accepted. */
+    answerCron?: (automation: keyof TicketAutomations, cron: string) => CronAnswer | undefined
   } = {},
 ) {
   let detail = initial
   let clock = 0
-  const runRequests: (keyof TicketAutomations)[] = []
+  const runRequests: Automation[] = []
+  let detailReads = 0
+  /**
+   * The detail with each schedule that is on given its `next_runs` as of this read, when the
+   * test said what those are; otherwise as it stands.
+   */
+  const withNextRuns = (current: TicketDetail): TicketDetail => {
+    if (nextRuns === undefined) return current
+    const automations = { ...current.automations }
+    for (const key of Object.keys(AUTOMATION_SENTENCE_LABEL) as (keyof TicketAutomations)[]) {
+      const schedule = automations[key]
+      if (schedule.enabled) automations[key] = { ...schedule, next_runs: nextRuns(key, schedule.cron) }
+    }
+    return { ...current, automations }
+  }
   const checkRunRequests: TicketCheck[] = []
   const requirementRequests: RequirementIn[] = []
   const questionRequests: QuestionIn[] = []
@@ -374,7 +434,11 @@ export function statefulTicketDetail(
   }
 
   const handlers = [
-    http.get(`/api/tickets/${initial.id}`, () => HttpResponse.json(detail)),
+    http.get(`/api/tickets/${initial.id}`, () => {
+      detailReads += 1
+      detail = withNextRuns(detail)
+      return HttpResponse.json(detail)
+    }),
     http.post(`/api/tickets/${initial.id}/tasks`, async ({ request }) => {
       const body = (await request.json()) as TaskCreate
       taskRequests.push(body)
@@ -457,27 +521,64 @@ export function statefulTicketDetail(
     http.patch(`/api/tickets/${initial.id}/automations`, async ({ request }) => {
       const body = (await request.json()) as TicketAutomationsIn
       automationRequests.push(body)
-      // One field_change per switch that actually moved; asking for what is already so is a no-op.
-      for (const key of Object.keys(AUTOMATION_SENTENCE_LABEL) as (keyof TicketAutomations)[]) {
-        const value = body[key]
-        if (value === undefined || value === null || detail.automations[key] === value) continue
-        const entry = makeTimelineEntry({
-          kind: "field_change",
-          actor: HUMAN_ACTOR,
-          body: `human turned ${value ? "on" : "off"} ${AUTOMATION_SENTENCE_LABEL[key]}`,
-          created_at: nextCreatedAt(),
-        })
-        detail = {
-          ...detail,
-          automations: { ...detail.automations, [key]: value },
-          timeline: [...detail.timeline, entry],
-          updated_at: entry.created_at,
+      const keys = Object.keys(AUTOMATION_SENTENCE_LABEL) as (keyof TicketAutomations)[]
+      // A cron the backend cannot schedule refuses the whole request before anything moves.
+      for (const key of keys) {
+        const cron = body[key]?.cron
+        if (cron === undefined || cron === null) continue
+        const answer = answerCron(key, cron)
+        if (answer !== undefined && "refuse" in answer) {
+          return HttpResponse.json(
+            {
+              detail: [
+                {
+                  type: "value_error",
+                  loc: ["body", "payload", key, "cron"],
+                  msg: `Value error, ${answer.refuse}`,
+                },
+              ],
+            },
+            { status: 422 },
+          )
         }
       }
+      // One field_change per thing that actually moved; asking for what is already so is a no-op.
+      for (const key of keys) {
+        const change = body[key]
+        if (change === undefined || change === null) continue
+        const schedule = detail.automations[key]
+        const label = AUTOMATION_SENTENCE_LABEL[key]
+        const said: string[] = []
+        let next = schedule
+        if (change.cron != null && change.cron !== schedule.cron) {
+          said.push(`changed the schedule of ${label} from ${schedule.cron} to ${change.cron}`)
+          next = { ...next, cron: change.cron }
+        }
+        if (change.enabled != null && change.enabled !== schedule.enabled) {
+          said.push(change.enabled ? `turned on ${label} (${next.cron})` : `turned off ${label}`)
+          next = { ...next, enabled: change.enabled, next_runs: [] }
+        }
+        if (said.length === 0) continue
+        const entries = said.map((sentence) =>
+          makeTimelineEntry({
+            kind: "field_change",
+            actor: HUMAN_ACTOR,
+            body: `human ${sentence}`,
+            created_at: nextCreatedAt(),
+          }),
+        )
+        detail = {
+          ...detail,
+          automations: { ...detail.automations, [key]: next },
+          timeline: [...detail.timeline, ...entries],
+          updated_at: entries[entries.length - 1]!.created_at,
+        }
+      }
+      detail = withNextRuns(detail)
       return HttpResponse.json(detail)
     }),
     http.post(`/api/tickets/${initial.id}/automations/:automation/run`, ({ params }) => {
-      const automation = params.automation as keyof TicketAutomations
+      const automation = params.automation as Automation
       runRequests.push(automation)
       const refused = refuseRun(automation)
       if (refused !== undefined) return HttpResponse.json({ detail: refused }, { status: 400 })
@@ -582,7 +683,7 @@ export function statefulTicketDetail(
      * Plays the detached worker starting a Claude Code session for the run of `automation`
      * that is in flight: the session is added to the run's `sessions`, so the next poll sees it.
      */
-    startRunSession(automation: keyof TicketAutomations, session: Actor) {
+    startRunSession(automation: Automation, session: Actor) {
       const run = detail.automation_runs[automation]
       if (run === null) throw new Error(`no ${automation} run to start a session for`)
       detail = {
@@ -599,7 +700,7 @@ export function statefulTicketDetail(
      * the next poll sees both.
      */
     finishRun(
-      automation: keyof TicketAutomations,
+      automation: Automation,
       patch: Partial<AutomationRun> = {},
       ticketPatch: Partial<TicketDetail> = {},
     ) {
@@ -661,6 +762,8 @@ export function statefulTicketDetail(
     flagRequests,
     /** Parsed bodies of every `PATCH .../automations` seen, in order. */
     automationRequests,
+    /** How many times `GET /api/tickets/:id` has been answered. */
+    detailReads: () => detailReads,
     /** Parsed bodies of every `POST /api/tickets/:id/tasks` seen, in order. */
     taskRequests,
     /** Every `POST /api/tasks/:id/state` seen, in order, with the task id it targeted. */
@@ -814,7 +917,7 @@ export function makeCronRun(overrides: Partial<CronRun> = {}): CronRun {
     id,
     status: "finished",
     trigger: "api",
-    kind: "pass",
+    kind: "import",
     ticket_id: null,
     automation: null,
     summary: "",
@@ -830,7 +933,7 @@ export function makeCronRun(overrides: Partial<CronRun> = {}): CronRun {
 /**
  * Builds a `PullRequestItem` in `mosaic-avantos/avantos`; `id` and `number` are required so a
  * test always says which PR it means. Defaults to an open PR with no comments, no triage
- * session, no known push, explain-diff off and no explanation — override what the test is about.
+ * session, no known push and no explanation — override what the test is about.
  */
 export function makePullRequest(
   overrides: Partial<PullRequestItem> & { id: number; number: number },
@@ -847,42 +950,24 @@ export function makePullRequest(
     comment_count: 0,
     last_triage_session: null,
     last_pushed_at: null,
-    explain_diff_interval_minutes: null,
     explanation: null,
     ...overrides,
   }
 }
 
 /**
- * Stateful handlers for the pull request listing: `GET /api/pull-requests` plus
- * `PUT /api/pull-requests/:id/explain-diff`. Each PUT records its parsed body with the PR id it
- * targeted, applies the interval to the in-memory row, and returns that row, so later GETs see
- * the new setting the way the real backend's do.
+ * Handlers for the pull request listing, `GET /api/pull-requests`, answering with the rows as
+ * the test has them now.
  *
  * Usage: `const prs = statefulPullRequests([pr]); server.use(...prs.handlers)`.
  */
 export function statefulPullRequests(initial: PullRequestItem[]) {
-  let rows = initial
-  const intervalRequests: { pullRequestId: number; body: ExplainDiffIn }[] = []
+  const rows = initial
 
-  const handlers = [
-    http.get("/api/pull-requests", () => HttpResponse.json(rows)),
-    http.put("/api/pull-requests/:id/explain-diff", async ({ params, request }) => {
-      const pullRequestId = Number(params.id)
-      const body = (await request.json()) as ExplainDiffIn
-      intervalRequests.push({ pullRequestId, body })
-      const row = rows.find((pr) => pr.id === pullRequestId)
-      if (row === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
-      const updated = { ...row, explain_diff_interval_minutes: body.interval_minutes }
-      rows = rows.map((pr) => (pr.id === pullRequestId ? updated : pr))
-      return HttpResponse.json(updated)
-    }),
-  ]
+  const handlers = [http.get("/api/pull-requests", () => HttpResponse.json(rows))]
 
   return {
     handlers,
-    /** Every `PUT /api/pull-requests/:id/explain-diff` seen, in order, with the PR it targeted. */
-    intervalRequests,
     /** The rows the "server" would return now. */
     current: () => rows,
   }
@@ -1161,4 +1246,141 @@ export function recordSearchParams(pathname = "/api/tickets"): URLSearchParams[]
     if (url.pathname === pathname) seen.push(url.searchParams)
   })
   return seen
+}
+
+type GlobalAutomation = components["schemas"]["GlobalAutomation"]
+type GlobalAutomationIn = components["schemas"]["GlobalAutomationIn"]
+type GlobalAutomationKey = GlobalAutomation["automation"]
+
+/** The three slots "0 3 * * *" fires at after the test's notional now, in UTC. */
+export const REBASE_NEXT_RUNS = [
+  "2026-12-02T08:00:00Z",
+  "2026-12-03T08:00:00Z",
+  "2026-12-04T08:00:00Z",
+]
+
+/**
+ * Builds a `GlobalAutomation`. Defaults to the nightly rebase, switched on at 3am Eastern, with
+ * its next three slots, never run and not running.
+ */
+export function makeGlobalAutomation(overrides: Partial<GlobalAutomation> = {}): GlobalAutomation {
+  return {
+    automation: "rebase_prs",
+    label: "Rebase open PRs onto main",
+    description:
+      "Every night a Claude session per open pull request rebases it onto the newest main, " +
+      "resolves any merge conflicts and force-pushes with lease.",
+    enabled: true,
+    cron: "0 3 * * *",
+    next_runs: REBASE_NEXT_RUNS,
+    last_run: null,
+    running: false,
+    ...overrides,
+  }
+}
+
+/**
+ * Stateful handlers for the Automations page: `GET /api/automations`,
+ * `PATCH /api/automations/:automation` and `POST /api/automations/:automation/run`, behaving the
+ * way the backend does: a PATCH changes only what it names and answers with the automation, a
+ * bad cron is refused with 422 the way django-ninja words it, and a run marks the automation
+ * `running` until the test calls `finishRun` (a second press joins the run with 200).
+ *
+ * Usage: `const automations = statefulGlobalAutomations([a]); server.use(...automations.handlers)`.
+ */
+export function statefulGlobalAutomations(
+  initial: GlobalAutomation[],
+  {
+    answerCron = () => undefined,
+    nextRuns = () => REBASE_NEXT_RUNS,
+  }: {
+    /** How to answer a PATCH that sets `cron`; by default it is accepted. */
+    answerCron?: (automation: GlobalAutomationKey, cron: string) => CronAnswer | undefined
+    /** The `next_runs` an automation that is on has for its cron. */
+    nextRuns?: (automation: GlobalAutomationKey, cron: string) => string[]
+  } = {},
+) {
+  let rows = initial
+  const patchRequests: { automation: string; body: GlobalAutomationIn }[] = []
+  const runRequests: string[] = []
+
+  const find = (key: string) => rows.find((row) => row.automation === key)
+  const put = (updated: GlobalAutomation) => {
+    rows = rows.map((row) => (row.automation === updated.automation ? updated : row))
+  }
+
+  const handlers = [
+    http.get("/api/automations", () => HttpResponse.json(rows)),
+    http.patch("/api/automations/:automation", async ({ params, request }) => {
+      const key = String(params.automation)
+      const body = (await request.json()) as GlobalAutomationIn
+      patchRequests.push({ automation: key, body })
+      const current = find(key)
+      if (current === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+      if (body.cron != null) {
+        const answer = answerCron(current.automation, body.cron)
+        if (answer !== undefined && "refuse" in answer) {
+          return HttpResponse.json(
+            {
+              detail: [
+                { type: "value_error", loc: ["body", "payload", "cron"], msg: `Value error, ${answer.refuse}` },
+              ],
+            },
+            { status: 422 },
+          )
+        }
+      }
+      const enabled = body.enabled ?? current.enabled
+      const cron = body.cron ?? current.cron
+      const updated: GlobalAutomation = {
+        ...current,
+        enabled,
+        cron,
+        next_runs: enabled ? nextRuns(current.automation, cron) : [],
+      }
+      put(updated)
+      return HttpResponse.json(updated)
+    }),
+    http.post("/api/automations/:automation/run", ({ params }) => {
+      const key = String(params.automation)
+      runRequests.push(key)
+      const current = find(key)
+      if (current === undefined) return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+      if (current.running && current.last_run !== null) {
+        return HttpResponse.json(current.last_run, { status: 200 })
+      }
+      const run = makeCronRun({
+        kind: "rebase_prs",
+        status: "running",
+        started_at: new Date().toISOString(),
+        finished_at: null,
+      })
+      put({ ...current, running: true, last_run: run })
+      return HttpResponse.json(run, { status: 202 })
+    }),
+  ]
+
+  return {
+    handlers,
+    /** Every PATCH seen, in order, with its parsed body. */
+    patchRequests,
+    /** The automation of every `POST .../run` seen, in order. */
+    runRequests,
+    /** Ends the run in flight, the way the worker does; later GETs show it finished. */
+    finishRun(key: GlobalAutomationKey, overrides: Partial<CronRun> = {}) {
+      const current = find(key)
+      if (current?.last_run == null) throw new Error(`no run of ${key} to finish`)
+      put({
+        ...current,
+        running: false,
+        last_run: {
+          ...current.last_run,
+          status: "finished",
+          finished_at: new Date().toISOString(),
+          ...overrides,
+        },
+      })
+    },
+    current: () => rows,
+  }
 }

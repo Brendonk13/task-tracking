@@ -12,7 +12,9 @@ browser only ever talks to one origin.
 
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -60,10 +62,21 @@ CLAUDE_SESSION_TIMEOUT_SECONDS = int(
     os.environ.get("CLAUDE_SESSION_TIMEOUT_SECONDS", "1800")
 )
 CLAUDE_MAX_BUDGET_USD = float(os.environ.get("CLAUDE_MAX_BUDGET_USD", "5"))
-# How many headless sessions one cron run may spawn, briefs and triage together.
+# How many headless sessions one cron run may spawn, whatever they are for.
 CRON_MAX_SESSIONS_PER_RUN = int(os.environ.get("CRON_MAX_SESSIONS_PER_RUN", "3"))
 # Scratch space for cron workers: logs and the triage analysis JSON.
 CRON_WORK_DIR = os.environ.get("CRON_WORK_DIR", str(BASE_DIR / "var"))
+# The time zone a ticket's automation schedules are read in: "0 9 * * *" is nine in the
+# morning here, whatever zone the server's own clock is on.
+CRON_TIME_ZONE = os.environ.get("CRON_TIME_ZONE", "America/New_York")
+try:
+    ZoneInfo(CRON_TIME_ZONE)
+except (ZoneInfoNotFoundError, ValueError) as error:
+    # Found here rather than on the first ticket read, where it would be a 500 on every
+    # page that lists a schedule.
+    raise ImproperlyConfigured(
+        f"CRON_TIME_ZONE={CRON_TIME_ZONE!r} is not a time zone (e.g. America/New_York)."
+    ) from error
 
 # ---- Working directories (see README "Working directory"). A person importing a
 # ticket by hand may say which checkout its sessions run in. Unlike the cron settings

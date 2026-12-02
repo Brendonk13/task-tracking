@@ -1,111 +1,18 @@
-import { useId, useRef, useState } from "react"
 import { ExternalLink } from "lucide-react"
-import {
-  usePullRequests,
-  useSetExplainDiffInterval,
-  type PullRequest,
-} from "@/api/hooks/pull-requests"
+import { usePullRequests, type PullRequest } from "@/api/hooks/pull-requests"
 import type { TicketDetail } from "@/api/hooks/tickets"
 import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
 import { PullRequestCommits } from "@/components/tickets/PullRequestCommits"
 import { formatRelativeTime } from "@/lib/time"
 
 type TicketPullRequest = TicketDetail["pull_requests"][number]
 
-/**
- * Reads the interval field: blank is off (`null`), a positive whole number is minutes, and
- * anything else is `undefined` — not an interval, so nothing is saved.
- */
-function parseInterval(raw: string): number | null | undefined {
-  const text = raw.trim()
-  if (text === "") return null
-  if (!/^\d+$/.test(text)) return undefined
-  const minutes = Number(text)
-  return minutes >= 1 ? minutes : undefined
-}
-
-/**
- * How often the explain-diffs cron should look at this PR. Saves on blur and on Enter, and
- * only when the value actually changed, so tabbing through the field sends nothing.
- */
-function ExplainDiffIntervalInput({ pullRequest }: { pullRequest: PullRequest }) {
-  const saved = pullRequest.explain_diff_interval_minutes ?? null
-  const [draft, setDraft] = useState(saved === null ? "" : String(saved))
-  const [invalid, setInvalid] = useState(false)
-  // What the server was last told, so Enter followed by blur does not send twice while the
-  // listing is still refetching.
-  const lastSent = useRef<number | null>(saved)
-  const saveInterval = useSetExplainDiffInterval()
-  const inputId = useId()
-  const errorId = useId()
-
-  const commit = (input: HTMLInputElement) => {
-    // A browser that let letters into a number field reports them as badInput with value "".
-    const minutes = input.validity.badInput ? undefined : parseInterval(draft)
-    if (minutes === undefined) {
-      setInvalid(true)
-      return
-    }
-    setInvalid(false)
-    if (minutes === lastSent.current) return
-    const previous = lastSent.current
-    lastSent.current = minutes
-    saveInterval.mutate(
-      { pullRequestId: pullRequest.id, intervalMinutes: minutes },
-      // A failed save told the server nothing, so the same value may be tried again.
-      { onError: () => (lastSent.current = previous) },
-    )
-  }
-
-  return (
-    <span className="inline-flex flex-wrap items-center gap-1">
-      <label htmlFor={inputId} className="text-muted-foreground">
-        Explain-diff interval (minutes)
-      </label>
-      <Input
-        id={inputId}
-        type="number"
-        inputMode="numeric"
-        min={1}
-        step={1}
-        placeholder="off"
-        className="h-7 w-20"
-        value={draft}
-        aria-invalid={invalid || undefined}
-        aria-describedby={invalid ? errorId : undefined}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={(event) => commit(event.currentTarget)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault()
-            commit(event.currentTarget)
-          }
-        }}
-      />
-      {invalid && (
-        <span id={errorId} role="alert" className="text-destructive">
-          Enter a whole number of minutes, or leave it blank for off.
-        </span>
-      )}
-      {saveInterval.isError && !invalid && (
-        <span role="alert" className="text-destructive">
-          Could not save the interval.
-        </span>
-      )}
-    </span>
-  )
-}
-
 function PullRequestRow({
   pullRequest,
   listed,
-  explainDiffOn,
 }: {
   pullRequest: TicketPullRequest
   listed: PullRequest | undefined
-  /** The ticket's explain-diff switch; off means the cron skips this PR whatever its interval. */
-  explainDiffOn: boolean
 }) {
   const commentCount = listed?.comment_count ?? 0
   const session = listed?.last_triage_session ?? null
@@ -159,18 +66,6 @@ function PullRequestRow({
           )}
         </>
       )}
-      {listed !== undefined && (
-        // Keyed on the saved value so a change made elsewhere resets the field.
-        <ExplainDiffIntervalInput
-          key={listed.explain_diff_interval_minutes ?? "off"}
-          pullRequest={listed}
-        />
-      )}
-      {!explainDiffOn && listed?.explain_diff_interval_minutes != null && (
-        <span className="text-muted-foreground">
-          Paused: diff explanations are off for this ticket.
-        </span>
-      )}
       <PullRequestCommits pullRequestId={pullRequest.id} />
     </li>
   )
@@ -204,7 +99,6 @@ export function PullRequestList({ ticket }: { ticket: TicketDetail }) {
               key={pullRequest.id}
               pullRequest={pullRequest}
               listed={byId.get(pullRequest.id)}
-              explainDiffOn={ticket.automations.explain_diff}
             />
           ))}
         </ul>

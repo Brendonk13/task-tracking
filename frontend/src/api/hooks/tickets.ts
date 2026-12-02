@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, errorDetail, unwrap } from "@/api/client"
+import { api, errorDetail, unwrap, validationMessage } from "@/api/client"
 import type { components, paths } from "@/api/schema.d.ts"
 import { alertsListQueryKey, alertsSummaryQueryKey } from "@/api/hooks/alerts"
 import { statusesQueryKey } from "@/api/hooks/statuses"
@@ -139,33 +139,49 @@ export function useSetNeedsHumanEyes(id: number) {
 }
 
 export type TicketAutomations = components["schemas"]["TicketAutomations"]
+export type TicketAutomationSchedule = components["schemas"]["TicketAutomationSchedule"]
 export type TicketAutomationsIn = components["schemas"]["TicketAutomationsIn"]
+/** What one save changes: per schedule, an `enabled` and/or a `cron`. */
+export type TicketScheduleChanges = Omit<TicketAutomationsIn, "actor_session_id">
 
-/** Sends only the switches being moved; the backend leaves every other one as it is. */
+/**
+ * Sends only what is being changed — one schedule's `enabled`, or its `cron` — and the backend
+ * leaves everything else as it is. The answer carries each schedule's `next_runs` worked out
+ * afresh, so the page shows when a schedule just turned on will first fire without asking.
+ *
+ * An expression the backend cannot schedule is refused with 422, and the error is its reason
+ * ("bad minute"): the person who typed it is still looking at the field and can fix it.
+ */
 export function useSetTicketAutomations(id: number) {
-  return useTicketMutation(
-    id,
-    (changes: Partial<TicketAutomations>) =>
-      api.PATCH("/api/tickets/{ticket_id}/automations", {
-        params: { path: { ticket_id: id } },
-        body: { ...changes, actor_session_id: HUMAN } satisfies TicketAutomationsIn,
-      }),
-  )
+  return useTicketMutation(id, async (changes: TicketScheduleChanges) => {
+    const response = await api.PATCH("/api/tickets/{ticket_id}/automations", {
+      params: { path: { ticket_id: id } },
+      body: { ...changes, actor_session_id: HUMAN } satisfies TicketAutomationsIn,
+    })
+    // Widened to `unknown`: the OpenAPI document declares no error response for this route,
+    // so the generated type says there can be none, but a refused expression answers 422.
+    const error: unknown = response.error
+    if (error !== undefined) {
+      throw new Error(validationMessage(error) ?? errorDetail(error) ?? "Could not save the schedule.")
+    }
+    return response
+  })
 }
 
 export type AutomationRun = components["schemas"]["AutomationRun"]
+export type Automation = components["schemas"]["Automation"]
 
 /**
- * Runs one automation on a ticket now, whatever its switch says. The backend answers with the
- * ticket, whose `automation_runs` already shows the run in flight (or the one that was already
- * going, which a second press joins), so the page reads "Running…" at once and `useTicket`
- * starts polling. A run that cannot be made — no Linear issue to brief, no open pull request —
+ * Runs one automation on a ticket now, whatever its schedule says (a brief has none). The
+ * backend answers with the ticket, whose `automation_runs` already shows the run in flight (or
+ * the one that was already going, which a second press joins), so the page reads "Running…"
+ * at once and `useTicket` starts polling. A run that cannot be made — no Linear issue to brief, no open pull request —
  * rejects with the backend's own sentence.
  */
 export function useRunTicketAutomation(id: number) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: async (automation: keyof TicketAutomations): Promise<TicketDetail> => {
+    mutationFn: async (automation: Automation): Promise<TicketDetail> => {
       const response = await api.POST("/api/tickets/{ticket_id}/automations/{automation}/run", {
         params: { path: { ticket_id: id, automation } },
       })
@@ -265,10 +281,13 @@ export function useRunTicketCheck(id: number) {
 export type TicketImportIn = components["schemas"]["TicketImportIn"]
 export type TicketImportResult = components["schemas"]["TicketImportResult"]
 
+export type TicketAutomationSwitches = components["schemas"]["TicketAutomationSwitches"]
+
 /**
- * Imports one Linear issue by URL, born with the given automation switches. The switches go
- * in the same request as the import, not in a PATCH afterwards, so the cron never sees the
- * new ticket with a switch on that the person had unticked.
+ * Imports one Linear issue by URL, with the schedules it should start with switched on. Those
+ * go in the same request as the import, not in a PATCH afterwards, so a person importing a
+ * ticket they are about to work on does not have to open it to start its triage. Only the
+ * switches that are on are named: one left out is off, as on every new ticket.
  *
  * `workingDirectory` is where the new ticket's sessions run; left out (or blank) the backend
  * uses its default checkout. Like the switches, it only applies to a ticket this call makes.
@@ -282,14 +301,18 @@ export function useImportTicket() {
   return useMutation({
     mutationFn: async (vars: {
       url: string
-      automations: TicketAutomations
+      automations: Record<keyof TicketAutomations, boolean>
       workingDirectory?: string
     }): Promise<TicketImportResult> => {
       const fallback = "Could not import the ticket."
+      const switchedOn: TicketAutomationSwitches = Object.fromEntries(
+        Object.entries(vars.automations).filter(([, on]) => on),
+      )
       const response = await api.POST("/api/tickets/import", {
         body: {
           urls: [vars.url],
-          automations: vars.automations,
+          // No key at all when nothing is switched on: the new ticket starts like any other.
+          ...(Object.keys(switchedOn).length > 0 ? { automations: switchedOn } : {}),
           // No key at all rather than "": the request reads as the backend default, plainly.
           ...(vars.workingDirectory ? { working_directory: vars.workingDirectory } : {}),
           actor_session_id: HUMAN,

@@ -5,6 +5,7 @@ import { TicketListPage } from "@/pages/TicketListPage"
 import {
   DEFAULT_WORKTREE_DIRECTORY,
   filterTickets,
+  makeAutomations,
   makeTicket,
   recordSearchParams,
   statefulTicketImport,
@@ -284,25 +285,32 @@ describe("TicketListPage", () => {
     expect(currentLocation().pathname).toBe("/")
   })
 
-  // Automations convention: a card whose ticket has any cron automation switched off carries an
-  // outline badge reading "automations off" whose title names what is off, by its label. A
-  // ticket with everything on shows no badge.
-  it("marks a ticket with an automation off, naming which on hover", async () => {
-    const partlyOff = makeTicket({
+  // Automations convention: a card whose ticket has a schedule switched on carries a badge
+  // reading "scheduled" whose title names what is on, by its label. Every schedule starts off,
+  // so a ticket with none on shows no badge.
+  it("marks a ticket with a schedule on, naming which on hover", async () => {
+    const triaged = makeTicket({
       id: 4,
-      title: "Quiet ticket",
-      automations: { ticket_brief: true, pr_triage: false, explain_diff: false },
+      title: "Busy ticket",
+      automations: makeAutomations({ pr_triage: { enabled: true } }),
     })
-    server.use(ticketsHandler([fixLogin, partlyOff]))
+    const both = makeTicket({
+      id: 5,
+      title: "Busier ticket",
+      automations: makeAutomations({ pr_triage: { enabled: true }, explain_diff: { enabled: true } }),
+    })
+    server.use(ticketsHandler([fixLogin, triaged, both]))
     renderWithProviders(<TicketListPage />)
 
-    await screen.findByText("Quiet ticket")
-    const badge = within(screen.getByRole("article", { name: /quiet ticket/i })).getByText(
-      "automations off",
-    )
-    expect(badge).toHaveAttribute("title", "Off: PR comment triage, Diff explanations")
-    const allOnCard = screen.getByRole("article", { name: /fix login/i })
-    expect(within(allOnCard).queryByText("automations off")).toBeNull()
+    await screen.findByText("Busy ticket")
+    expect(
+      within(screen.getByRole("article", { name: "Busy ticket" })).getByText("scheduled"),
+    ).toHaveAttribute("title", "On: PR comment triage")
+    expect(
+      within(screen.getByRole("article", { name: "Busier ticket" })).getByText("scheduled"),
+    ).toHaveAttribute("title", "On: PR comment triage, Diff explanations")
+    const allOffCard = screen.getByRole("article", { name: /fix login/i })
+    expect(within(allOffCard).queryByText("scheduled")).toBeNull()
   })
 
   it("shows each ticket's Linear identifier on its card and names the card by it", async () => {
@@ -341,10 +349,11 @@ describe("TicketListPage", () => {
 
 // Import convention: a button named "Import ticket" beside the filters opens a popover
 // (role="dialog", named "Import ticket") holding a textbox labelled "Linear URL", a working
-// directory field, the three automation checkboxes ("Ticket brief", "PR comment triage", "Diff explanations") in a group
-// named "Automations", all checked, and a submit button named "Import" that is disabled while
-// the URL is blank. Submitting — the button, or Enter in the textbox — POSTs
-// /api/tickets/import once with `urls: [the URL]`, every switch as the checkboxes stand, and
+// directory field, one checkbox per schedule ("PR comment triage", "Diff explanations") in a
+// group named "Automations", all unticked (a brief has no schedule, so no box), and a submit
+// button named "Import" that is disabled while the URL is blank. Submitting — the button, or
+// Enter in the textbox — POSTs /api/tickets/import once with `urls: [the URL]`, `automations`
+// naming only the ticked schedules as `true` (no `automations` key when none is ticked), and
 // actor_session_id "human". The answer is shown in the popover: `imported` reads "Imported"
 // with a link named "Open ticket" to /tickets/{id}, empties the form and refetches the list;
 // `adopted` and `exists` say the automations and working directory were left as they were, with
@@ -383,22 +392,22 @@ describe("TicketListPage import", () => {
     return dialog
   }
 
-  it("starts with every automation checked and nothing to import", async () => {
+  it("starts with every schedule unticked, no brief to tick, and nothing to import", async () => {
     const user = userEvent.setup()
     renderWithProviders(<TicketListPage />)
 
     const dialog = await openImport(user)
 
     const automations = within(dialog).getByRole("group", { name: "Automations" })
-    expect(within(automations).getAllByRole("checkbox")).toHaveLength(3)
-    expect(within(automations).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
-    expect(within(automations).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
-    expect(within(automations).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+    expect(within(automations).getAllByRole("checkbox")).toHaveLength(2)
+    expect(within(automations).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked()
+    expect(within(automations).getByRole("checkbox", { name: "Diff explanations" })).not.toBeChecked()
+    expect(within(automations).queryByRole("checkbox", { name: "Ticket brief" })).toBeNull()
     expect(within(dialog).getByRole("textbox", { name: "Linear URL" })).toHaveValue("")
     expect(within(dialog).getByRole("button", { name: "Import" })).toBeDisabled()
   })
 
-  it('sends the URL with an unticked automation off, the others on, as "human"', async () => {
+  it('sends only the ticked schedule, switched on, with the URL, as "human"', async () => {
     const user = userEvent.setup()
     const imports = statefulTicketImport({ outcome: "imported", ticket_id: 9 })
     server.use(...imports.handlers)
@@ -412,7 +421,25 @@ describe("TicketListPage import", () => {
     await waitFor(() => expect(imports.requests).toHaveLength(1))
     expect(imports.requests[0]).toEqual({
       urls: [CON9_URL],
-      automations: { ticket_brief: true, pr_triage: true, explain_diff: false },
+      automations: { explain_diff: true },
+      working_directory: DEFAULT_WORKTREE_DIRECTORY,
+      actor_session_id: "human",
+    })
+  })
+
+  it("sends no automations at all when no schedule is ticked", async () => {
+    const user = userEvent.setup()
+    const imports = statefulTicketImport({ outcome: "imported", ticket_id: 9 })
+    server.use(...imports.handlers)
+    renderWithProviders(<TicketListPage />)
+
+    const dialog = await openImport(user)
+    await user.type(within(dialog).getByRole("textbox", { name: "Linear URL" }), CON9_URL)
+    await user.click(within(dialog).getByRole("button", { name: "Import" }))
+
+    await waitFor(() => expect(imports.requests).toHaveLength(1))
+    expect(imports.requests[0]).toEqual({
+      urls: [CON9_URL],
       working_directory: DEFAULT_WORKTREE_DIRECTORY,
       actor_session_id: "human",
     })
@@ -431,7 +458,7 @@ describe("TicketListPage import", () => {
     const dialog = await openImport(user)
     const urlBox = within(dialog).getByRole("textbox", { name: "Linear URL" })
     const directoryBox = within(dialog).getByRole("textbox", { name: "Working directory" })
-    await user.click(within(dialog).getByRole("checkbox", { name: "Ticket brief" }))
+    await user.click(within(dialog).getByRole("checkbox", { name: "PR comment triage" }))
     await user.selectOptions(within(dialog).getByRole("combobox", { name: "Worktree" }), LINT_WORKTREE)
     // Enter in the textbox submits, the same as the button.
     await user.type(urlBox, `${CON9_URL}{Enter}`)
@@ -443,14 +470,14 @@ describe("TicketListPage import", () => {
       "/tickets/9",
     )
     expect(imports.requests).toHaveLength(1)
-    expect(imports.requests[0]?.automations?.ticket_brief).toBe(false)
+    expect(imports.requests[0]?.automations).toEqual({ pr_triage: true })
     expect(imports.requests[0]?.working_directory).toBe(LINT_WORKTREE)
 
     // The list is refetched, so the new ticket is there without a reload...
     expect(await screen.findByRole("article", { name: /retry the webhook/i })).toBeInTheDocument()
     // ...and the form is ready for the next one, switches and directory back where they start.
     expect(urlBox).toHaveValue("")
-    expect(within(dialog).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
+    expect(within(dialog).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked()
     expect(directoryBox).toHaveValue(DEFAULT_WORKTREE_DIRECTORY)
     expect(within(dialog).getByRole("button", { name: "Import" })).toBeDisabled()
   })
@@ -484,7 +511,7 @@ describe("TicketListPage import", () => {
       )
       // Nothing was made, so what the person typed and chose is still there.
       expect(urlBox).toHaveValue(CON9_URL)
-      expect(within(dialog).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked()
+      expect(within(dialog).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
       expect(within(dialog).getByRole("textbox", { name: "Working directory" })).toHaveValue(
         LINT_WORKTREE,
       )

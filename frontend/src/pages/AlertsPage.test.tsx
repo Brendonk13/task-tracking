@@ -232,19 +232,21 @@ describe("AlertsPage", () => {
     expect(screen.queryByRole("button", { name: /mark all viewed/i })).toBeNull()
   })
 
-  // Crons convention: the alerts page carries the one control that starts a cron pass, because
-  // a pass is what produces alerts. The control is a <button> named "Run crons", and the state
-  // of the crons lives beside it in a single role="status" element, so a person (and a test)
-  // reads one sentence rather than assembling one:
-  //   not running -> "Last run: finished <relative time of finished_at>"
-  //   running     -> "Running since <relative time of started_at>"
-  // The button is disabled while a run is in flight — the backend refuses a second pass
-  // anyway (C5.2), so offering the click would be a lie.
+  // Import convention: the alerts page carries the one control that starts an import of new
+  // tickets from Linear and pull requests from GitHub, because a new ticket is what raises an
+  // alert. The control is a <button> named "Import", and the state of the imports lives beside
+  // it in a single role="status" element, so a person (and a test) reads one sentence rather
+  // than assembling one:
+  //   never run   -> "No imports yet"
+  //   not running -> "Last import: finished <relative time of finished_at>"
+  //   running     -> "Importing since <relative time of started_at>"
+  // The button is disabled while an import is in flight — the backend would only join it, so
+  // offering the click would be a lie.
   //
-  // Freshness convention: the page polls GET /api/crons/summary while a run is going, but a
-  // click must not wait for the next poll — after POST /api/crons/run succeeds the summary is
+  // Freshness convention: the page polls GET /api/crons/summary while an import is going, but a
+  // click must not wait for the next poll — after POST /api/crons/import succeeds the summary is
   // re-read at once, which is why the assertions below hold within the default waitFor window.
-  describe("run crons", () => {
+  describe("import", () => {
     // Frozen "now" for deterministic relative times, as in SessionsPage.test.tsx.
     const NOW = new Date("2026-09-12T12:00:00Z")
 
@@ -256,14 +258,14 @@ describe("AlertsPage", () => {
       vi.useRealTimers()
     })
 
-    it("run crons button posts to /api/crons/run and shows running state then last run status", async () => {
+    it("the import button posts to /api/crons/import and shows importing, then how the last one ended", async () => {
       const user = userEvent.setup()
       const requests = recordRequests()
       const lastRun = makeCronRun({
         id: 11,
         status: "finished",
         trigger: "command",
-        summary: "2 tickets imported, 1 pull request triaged",
+        summary: "2 tickets imported, 1 pull request found",
         started_at: "2026-09-12T09:55:00Z",
         created_at: "2026-09-12T09:55:00Z",
         finished_at: "2026-09-12T10:00:00Z", // 2 hours before NOW
@@ -277,15 +279,15 @@ describe("AlertsPage", () => {
         created_at: "2026-09-12T11:30:00Z",
         finished_at: null,
       })
-      // The summary the "server" would give right now. POSTing a run changes it, exactly as
-      // starting a pass changes it on the backend, so every later poll sees the run in flight.
+      // The summary the "server" would give right now. POSTing an import changes it, exactly as
+      // starting one changes it on the backend, so every later poll sees the import in flight.
       let summary: CronsSummary = { running: false, last_run: lastRun }
       const runRequests: string[] = []
       server.use(
         alertsHandler([]),
         http.get("/api/pull-requests", () => HttpResponse.json([])),
         cronsSummaryHandler(() => summary),
-        http.post("/api/crons/run", ({ request }) => {
+        http.post("/api/crons/import", ({ request }) => {
           runRequests.push(request.method)
           summary = { running: true, last_run: newRun }
           return HttpResponse.json(newRun, { status: 202 })
@@ -293,23 +295,36 @@ describe("AlertsPage", () => {
       )
       renderWithProviders(<AlertsPage />)
 
-      // Nothing is running: the page says how the last pass ended and when, and offers the run.
+      // Nothing is running: the page says how the last import ended and when, and offers one.
       const status = await screen.findByRole("status")
-      await waitFor(() => expect(status).toHaveTextContent(/last run: finished 2 hours ago/i))
-      const button = screen.getByRole("button", { name: /run crons/i })
+      await waitFor(() => expect(status).toHaveTextContent(/last import: finished 2 hours ago/i))
+      const button = screen.getByRole("button", { name: "Import" })
       expect(button).toBeEnabled()
 
       await user.click(button)
 
-      // The click asked the backend to start a pass — as a POST, to the crons endpoint.
+      // The click asked the backend to start an import — as a POST, to the import endpoint.
       await waitFor(() => expect(runRequests).toEqual(["POST"]))
-      expect(requests).toContain("/api/crons/run")
+      expect(requests).toContain("/api/crons/import")
 
-      // ...and with a pass in flight the page says so, and stops offering a second one.
+      // ...and with an import in flight the page says so, and stops offering a second one.
       await waitFor(() =>
-        expect(screen.getByRole("status")).toHaveTextContent(/running since 30 minutes ago/i),
+        expect(screen.getByRole("status")).toHaveTextContent(/importing since 30 minutes ago/i),
       )
-      expect(screen.getByRole("button", { name: /run crons/i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: "Import" })).toBeDisabled()
+    })
+
+    it("says there have been no imports yet, and offers one", async () => {
+      server.use(
+        alertsHandler([]),
+        http.get("/api/pull-requests", () => HttpResponse.json([])),
+        cronsSummaryHandler({ running: false, last_run: null }),
+      )
+      renderWithProviders(<AlertsPage />)
+
+      const status = await screen.findByRole("status")
+      await waitFor(() => expect(status).toHaveTextContent("No imports yet"))
+      expect(screen.getByRole("button", { name: "Import" })).toBeEnabled()
     })
   })
 })

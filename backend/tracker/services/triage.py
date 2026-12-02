@@ -2,11 +2,19 @@
 a reviewer an answer.
 
 A review comment nobody has answered is work a human owes somebody else, and it is the
-only reason this app watches pull requests at all. The cron hands each such PR to a
-Claude Code session so the reading — which comment is right, what the code actually says
-— is already done by the time a person sits down with the PR. The session runs in the
-working copy configured for that PR's repository, because a triage reads the diff, and
-the wrong checkout reads the wrong code.
+only reason this app watches pull requests at all. A ticket whose triage schedule is on
+has each of its open PRs handed to a Claude Code session when a new comment is waiting,
+so the reading — which comment is right, what the code actually says — is already done
+by the time a person sits down with the PR. The session runs in the working copy
+configured for that PR's repository, because a triage reads the diff, and the wrong
+checkout reads the wrong code.
+
+The schedule fires every few minutes over the same conversation, so nothing here may
+judge a comment twice. That is held in two places. A comment a session has judged is
+marked (``mark_triaged``), and a PR with no unmarked comment waiting starts no session
+at all. And when one new comment does start a session on a PR that was triaged before,
+the prompt names which comments are new and which an earlier run already judged, so the
+session does not write the old ones up a second time.
 """
 
 import json
@@ -548,12 +556,35 @@ def analysis_path(session: models.Session) -> str:
     return str(triage_dir() / f"{session.session_id}.json")
 
 
-def triage_prompt(pull_request: models.PullRequest, path: str) -> str:
-    """Point the skill at one pull request, the way its own interface reads.
+def comment_line(comment: models.PRComment) -> str:
+    """One comment, named the way GitHub and a reader both can find it."""
+    where = ""
+    if comment.path:
+        where = f" on {comment.path}" + (f":{comment.line}" if comment.line else "")
+    return (
+        f"- {comment.kind} {comment.github_id} by {comment.author}{where}: {comment.url}"
+    )
+
+
+def triage_prompt(
+    pull_request: models.PullRequest,
+    path: str,
+    pending: list[models.PRComment],
+    judged: list[models.PRComment],
+) -> str:
+    """Point the skill at one pull request, and at the comments nobody has judged yet.
 
     The skill takes the PR, its repository and the login whose unanswered comments are
     being looked for, because it talks to GitHub itself rather than being handed what
     this app already cached.
+
+    Left to itself it would judge every comment that login has not answered — and a
+    comment a person has not answered *yet* is still unanswered on GitHub after a
+    triage has judged it and made its task. So the run is told what this app knows and
+    GitHub does not: ``pending`` are the comments to judge, and ``judged`` are the ones
+    an earlier run already wrote up, to be read as context and left out of the items.
+    That is what keeps one new comment on a long thread from producing a second copy of
+    every task the last triage made.
 
     The analysis is then asked for twice — as a file at ``path`` and as the structured
     output — because either one alone can go missing: a long run may end without an
@@ -561,13 +592,25 @@ def triage_prompt(pull_request: models.PullRequest, path: str) -> str:
     ban on posting is repeated here in words the model reads, even though the deny list
     already enforces it, because the skill is capable of replying on GitHub by itself.
     """
-    return (
+    lines = [
         f"{TRIAGE_SKILL} --pr {pull_request.number} --repo {pull_request.repo} "
-        f"--user {settings.GITHUB_USER}\n"
+        f"--user {settings.GITHUB_USER}",
+        "Judge ONLY these comments, which no earlier triage has judged:",
+        *[comment_line(comment) for comment in pending],
+    ]
+    if judged:
+        lines += [
+            "An earlier triage of this PR already judged the comments below, and the "
+            "tasks for them already exist. Do NOT include them as items, even where "
+            "they still look unanswered on GitHub; read them only as context:",
+            *[comment_line(comment) for comment in judged],
+        ]
+    lines.append(
         f"Regardless of item count, write the full analysis JSON "
         f"(render_report.py input schema) to {path} and return the same object as your "
         f"structured output. Do not post anything."
     )
+    return "\n".join(lines)
 
 
 def thread_root(comment: models.PRComment, by_github_id: dict[int, models.PRComment]):
@@ -590,8 +633,8 @@ def thread_root(comment: models.PRComment, by_github_id: dict[int, models.PRComm
 def pending_comments(pull_request: models.PullRequest) -> list[models.PRComment]:
     """The comments on a PR that are still waiting on its author.
 
-    Waiting means three things. Nobody here has triaged it yet, so a pass over unchanged
-    work starts nothing. It was not written by the configured user — their own comments
+    Waiting means three things. Nobody here has triaged it yet, so a schedule firing over
+    unchanged work starts nothing. It was not written by the configured user — their own comments
     are the answers, not the questions. And the thread it hangs in does not end in one
     of the user's comments: once he has replied, the reviewer's comment is settled, and
     answering somebody never deletes what they wrote, so a rule that only counted other
@@ -612,10 +655,23 @@ def pending_comments(pull_request: models.PullRequest) -> list[models.PRComment]
     ]
 
 
+def judged_comments(pull_request: models.PullRequest) -> list[models.PRComment]:
+    """The other people's comments on a PR that an earlier triage already judged.
+
+    The configured user's own comments are left out: those are the answers, which a
+    session can read on GitHub, and nothing was ever judged about them.
+    """
+    return list(
+        pull_request.comments.filter(triaged_at__isnull=False).exclude(
+            author=settings.GITHUB_USER
+        )
+    )
+
+
 def mark_triaged(comments: list[models.PRComment], session: models.Session) -> None:
     """Record that this session judged these comments, so nothing judges them again.
 
-    A cron sees the same pull request on every pass, and answering a reviewer never
+    A schedule sees the same pull request every time it fires, and answering a reviewer never
     deletes what they wrote, so the feed a later run reads is the feed this one read.
     Being triaged therefore has to live on the comment itself: it is what takes the
     comment out of the pending set for good, and it is per comment rather than per pull
@@ -624,25 +680,6 @@ def mark_triaged(comments: list[models.PRComment], session: models.Session) -> N
     models.PRComment.objects.filter(id__in=[comment.id for comment in comments]).update(
         triaged_by=session, triaged_at=timezone.now()
     )
-
-
-def pull_requests_needing_triage():
-    """The open PRs that have a comment nobody has answered.
-
-    Only open ones: a merged or closed PR's conversation is over, and triaging it would
-    produce work on code that has already shipped.
-
-    Not the PRs of a ticket whose triage a person switched off. Their comments are
-    still imported and stay pending — nothing marks them settled — so switching triage
-    back on hands them to the next pass.
-    """
-    return [
-        pull_request
-        for pull_request in models.PullRequest.objects.filter(
-            state=models.PullRequestState.OPEN
-        ).exclude(automations.pull_requests_off(models.Automation.PR_TRIAGE))
-        if pending_comments(pull_request)
-    ]
 
 
 def triage_pull_request(
@@ -677,7 +714,12 @@ def triage_pull_request(
     )
     result = runner.run(
         ClaudeRequest(
-            prompt=triage_prompt(pull_request, analysis_path(session)),
+            prompt=triage_prompt(
+                pull_request,
+                analysis_path(session),
+                pending,
+                judged_comments(pull_request),
+            ),
             cwd=directory,
             session_id=session.session_id,
             model=session.model,
@@ -707,38 +749,14 @@ def triage_pull_request(
     return session
 
 
-def triage_pull_requests(run: models.CronRun) -> list[models.Session]:
-    """Start one triage session per pull request that owes a reviewer an answer.
-
-    A PR whose repository has no configured working copy is passed over rather than run
-    somewhere guessed: a triage reads the diff, and there is no safe default checkout.
-
-    Only as many sessions are started as the run has left of its allowance, which is the
-    same allowance the brief step spent from earlier in the pass — one run, one ceiling.
-    A PR that does not fit waits: its comments are still unanswered, so
-    ``pull_requests_needing_triage`` will offer it again on the next pass. The work is
-    deferred, never dropped.
-    """
-    runner = ClaudeRunner(settings.CLAUDE_BIN)
-    started = []
-    for pull_request in pull_requests_needing_triage():
-        if sessions.remaining_session_budget(run) <= 0:
-            break
-        directory = settings.REPO_DIRS.get(pull_request.repo)
-        if not directory:
-            continue
-        started.append(triage_pull_request(run, runner, pull_request, directory))
-    return started
-
-
 def cannot_triage(
     run: models.CronRun, pull_request: models.PullRequest, reason: str
 ) -> models.Alert:
-    """Record why a triage a person asked for could not look at one of the ticket's PRs.
+    """Record why a triage could not look at one of a ticket's PRs.
 
-    The pass skips such a PR in silence, because it will be back in fifteen minutes. A
-    person who pressed a button is owed the reason, or the button did nothing and
-    never said why.
+    Whether a person pressed the button or turned the schedule on, they asked for this
+    ticket's PRs to be triaged, and are owed the reason when one cannot be — or the
+    schedule would tick over in silence for ever.
     """
     return models.Alert.objects.create(
         kind=models.AlertKind.CRON_ERROR,
@@ -749,21 +767,29 @@ def cannot_triage(
     )
 
 
-def triage_on_demand(run: models.CronRun) -> list[models.Session]:
-    """Triage the open pull requests of the one ticket a person asked about.
+def triage_ticket(
+    run: models.CronRun,
+    ticket: models.Ticket,
+    runner: ClaudeRunner,
+    client: github.GhClient,
+) -> tuple[list[models.Session], int]:
+    """Triage each open pull request of one ticket that has a comment waiting.
 
-    The ticket's triage switch is not consulted: it is for what the pass does unasked,
-    and asking was the request. The comments are read from GitHub first, because the
-    stored conversation is as old as the last pass and the person asking has very
-    likely just seen a comment arrive. A PR nobody is waiting on still starts nothing —
-    a session with no comment to judge is paid for and concludes nothing — so a run
-    that started no session means every reviewer has been answered.
+    Returns the sessions started, and how many of the ticket's PRs were left unlooked
+    at because the run's session allowance was spent.
+
+    GitHub is asked first, for each PR: nothing else keeps the stored row current now
+    that imports only happen when a person asks for one. What it says about the PR
+    itself is written onto the row, so a PR merged or closed since the last look is
+    passed over — its conversation is finished, and a triage would make work on code
+    that has shipped. Then its comments are read, because the stored conversation is as
+    old as the last look and a triage is about what was said since.
+
+    A PR nobody is waiting on starts nothing — a session with no comment to judge is
+    paid for and concludes nothing — so a quiet ticket costs a few ``gh`` reads per PR
+    and no session, however often it is looked at. A PR that cannot be looked at says why in an
+    alert and the rest still get their turn.
     """
-    ticket = run.ticket
-    if ticket is None:
-        return []
-    runner = ClaudeRunner(settings.CLAUDE_BIN)
-    client = github.GhClient()
     waiting = list(ticket.pull_requests.filter(state=models.PullRequestState.OPEN))
     started = []
     for index, pull_request in enumerate(waiting):
@@ -774,6 +800,9 @@ def triage_on_demand(run: models.CronRun) -> list[models.Session]:
             )
             continue
         try:
+            pull_request_service.refresh(client, pull_request)
+            if pull_request.state != models.PullRequestState.OPEN:
+                continue
             pull_request_service.store_comments(client, pull_request)
         except github.GitHubError as error:
             cannot_triage(run, pull_request, str(error))
@@ -781,9 +810,67 @@ def triage_on_demand(run: models.CronRun) -> list[models.Session]:
         if not pending_comments(pull_request):
             continue
         if sessions.remaining_session_budget(run) <= 0:
-            sessions.record_allowance_spent(
-                run, ticket=ticket, left=len(waiting) - index, noun="pull request"
-            )
-            break
+            return started, len(waiting) - index
         started.append(triage_pull_request(run, runner, pull_request, directory))
+    return started, 0
+
+
+def work_due(now) -> bool:
+    """Whether any ticket's triage schedule has fallen due."""
+    return bool(automations.due(models.Automation.PR_TRIAGE, now))
+
+
+def stand_down(run: models.CronRun) -> None:
+    """Give the due schedules their turn, for a run whose triage step could not start.
+
+    Left due, they would start the same empty run, and the same alert, every minute
+    until the config is fixed.
+    """
+    automations.advance_due(models.Automation.PR_TRIAGE)
+
+
+def triage_scheduled(run: models.CronRun) -> list[models.Session]:
+    """Triage the tickets whose triage schedule has fallen due.
+
+    Each due ticket is looked at once and then waits for its next slot
+    (``automations.advance``), whether or not a session was started: "nothing new was
+    said" is the usual answer, and it is an answer. The exception is a ticket the run
+    could not finish because its session allowance ran out. That one is left due, so
+    the next minute's tick takes it up again, and the PRs already triaged cost it
+    nothing, since their comments are marked. The work is deferred, never dropped.
+
+    A ticket a person is triaging by hand at this moment is given its turn without
+    being looked at: two sessions over the same comments would write every task twice.
+    """
+    runner = ClaudeRunner(settings.CLAUDE_BIN)
+    client = github.GhClient()
+    started = []
+    for schedule in automations.due(models.Automation.PR_TRIAGE, timezone.now()):
+        if automations.running_on_demand(schedule.ticket, models.Automation.PR_TRIAGE):
+            automations.advance(schedule)
+            continue
+        sessions_started, left = triage_ticket(run, schedule.ticket, runner, client)
+        started += sessions_started
+        if not left:
+            automations.advance(schedule)
+    return started
+
+
+def triage_on_demand(run: models.CronRun) -> list[models.Session]:
+    """Triage the open pull requests of the one ticket a person asked about.
+
+    The ticket's triage schedule is not consulted: it is for what the clock does
+    unasked, and asking was the request. Otherwise this is what the schedule does
+    (``triage_ticket``), so a run that started no session means every reviewer has
+    been answered or already judged. A run a person asked for has no next minute to
+    leave work to, so PRs left over when the allowance ran out are said in an alert.
+    """
+    ticket = run.ticket
+    if ticket is None:
+        return []
+    started, left = triage_ticket(
+        run, ticket, ClaudeRunner(settings.CLAUDE_BIN), github.GhClient()
+    )
+    if left:
+        sessions.record_allowance_spent(run, ticket=ticket, left=left, noun="pull request")
     return started

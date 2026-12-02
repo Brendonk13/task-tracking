@@ -16,7 +16,7 @@ from django.utils.dateparse import parse_datetime
 from tracker import models, schemas
 from tracker.tests import fakes
 from tracker.tests.conftest import register_session
-from tracker.tests.test_ticket_automations import create_ticket
+from tracker.tests.test_automation_schedules import create_ticket
 
 pytestmark = pytest.mark.django_db
 

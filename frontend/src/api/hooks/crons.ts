@@ -7,12 +7,12 @@ export type CronsSummary = components["schemas"]["CronsSummary"];
 
 export const cronsSummaryQueryKey = ["crons", "summary"] as const;
 
-/** How often the summary is re-read while a pass is in flight. */
+/** How often the summary is re-read while an import is in flight. */
 const RUNNING_POLL_MS = 5000;
 
 /**
- * The state of the crons. A pass finishes on its own, so while one is running the summary is
- * polled; once nothing is running there is nothing to wait for and the polling stops.
+ * The state of the imports. An import finishes on its own, so while one is running the summary
+ * is polled; once nothing is running there is nothing to wait for and the polling stops.
  */
 export function useCronsSummary() {
   return useQuery({
@@ -29,14 +29,18 @@ export function useCronsSummary() {
 }
 
 /**
- * Starts a cron pass. The backend refuses a second pass while one is in flight (C5.2), so the
- * summary is invalidated at once rather than waiting for the next poll.
+ * Starts an import of new tickets from Linear and pull requests from GitHub. Only one runs at a
+ * time — a second press joins the one in flight — so the summary is invalidated at once rather
+ * than waiting for the next poll, and the header reads "Importing" straight away.
  */
-export function useRunCrons() {
+export function useStartImport() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (): Promise<CronRun> => {
-      return unwrap(await api.POST("/api/crons/run"), "Failed to run crons");
+      return unwrap(
+        await api.POST("/api/crons/import"),
+        "Failed to start the import",
+      );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: cronsSummaryQueryKey });

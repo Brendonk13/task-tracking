@@ -7,6 +7,7 @@ import {
   SquareTerminal,
   Sun,
   Ticket,
+  Workflow,
 } from "lucide-react"
 import { NavLink } from "react-router-dom"
 import { useAlertsSummary } from "@/api/hooks/alerts"
@@ -29,6 +30,7 @@ const navItems: NavItem[] = [
   { to: "/", label: "Tickets", icon: Ticket, badge: "needs_human_eyes" },
   { to: "/sessions", label: "Sessions", icon: SquareTerminal },
   { to: "/alerts", label: "Alerts", icon: Bell, badge: "alerts" },
+  { to: "/automations", label: "Automations", icon: Workflow },
 ]
 
 function badgeLabel(kind: BadgeKind, count: number): string {

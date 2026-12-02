@@ -1,12 +1,15 @@
-"""The cron: one run over the work this app watches, recorded as a ``CronRun``.
+"""The cron: one run of the work this app does unattended, recorded as a ``CronRun``.
 
-A run is one of three kinds (``CronRunKind``). A ``pass`` is the fifteen-minute sweep:
-import tickets, brief them, import pull requests, triage their comments. An
-``explain_diffs`` run is the minute-by-minute check of the PRs someone asked to have
-explained. An ``on_demand`` run is one of those automations done for one ticket because
-a person asked (``services.on_demand``). All are the same machinery — a row, a detached
-worker, steps checked against their config and isolated from each other — and differ
-only in which steps they run.
+A run is one of four kinds (``CronRunKind``). A ``scheduled`` run is the clock: a
+system cron line hits ``POST /crons/tick`` every minute, and when a ticket's schedule
+has fallen due — or a commit range is waiting to be explained — a run does that work.
+An ``import`` run reads Linear and GitHub for new tickets and pull requests, and only
+happens when a person asks for one. An ``on_demand`` run is one automation done for one
+ticket because a person asked (``services.on_demand``). A ``rebase_prs`` run rebases
+every open PR onto main (``services.rebase_prs``), when its global schedule falls due
+or a person asks. All are the same machinery — a row, a detached worker, steps checked
+against their config and isolated from each other — and differ only in which steps
+they run.
 
 The command and the API are both thin wrappers over ``start_run`` and ``execute``, so
 a run behaves the same however it was triggered.
@@ -21,10 +24,13 @@ from django.utils import timezone
 from tracker import models
 from tracker.integrations import github, linear, processes
 from tracker.services import (
+    automations,
     briefs,
     diff_explanations,
+    global_automations,
     linear_import,
     pull_requests,
+    rebase_prs,
     ticket_checks,
     triage,
 )
@@ -33,7 +39,7 @@ from tracker.services import (
 def start_run(
     trigger: models.CronRunTrigger | str,
     pid: int | None = None,
-    kind: models.CronRunKind | str = models.CronRunKind.PASS,
+    kind: models.CronRunKind | str = models.CronRunKind.SCHEDULED,
     *,
     ticket: models.Ticket | None = None,
     automation: models.Automation | str | None = None,
@@ -41,21 +47,19 @@ def start_run(
     """Record a run as ``running`` before any work happens, so a crash is still visible.
 
     ``ticket`` and ``automation`` are what an ``on_demand`` run was asked for; the
-    clock-driven kinds leave both out.
+    other kinds leave both out.
     """
     return models.CronRun.objects.create(
         trigger=trigger, pid=pid, kind=kind, ticket=ticket, automation=automation
     )
 
 
-def running_run(
-    kind: models.CronRunKind | str = models.CronRunKind.PASS,
-) -> models.CronRun | None:
+def running_run(kind: models.CronRunKind | str) -> models.CronRun | None:
     """The run of ``kind`` currently in flight, if any.
 
     ``one_running_cron_run_per_kind`` means there is at most one per kind, so callers
     can treat this as the run rather than as the newest of several. A run of the other
-    kind is not in the way: the two are different jobs on different clocks.
+    kind is not in the way: an import and the minute's tick are different jobs.
     """
     return models.CronRun.objects.filter(
         status=models.CronRunStatus.RUNNING, kind=kind
@@ -129,8 +133,8 @@ def spawn_worker(run: models.CronRun) -> models.CronRun:
     return run
 
 
-# What each step of the pass needs from the environment (§2). A step whose settings
-# are not all filled in cannot run, so it is skipped rather than half-done.
+# What each step needs from the environment (§2). A step whose settings are not all
+# filled in cannot run, so it is skipped rather than half-done.
 IMPORT_TICKETS = "import tickets from Linear"
 WRITE_BRIEFS = "write ticket briefs"
 IMPORT_PRS = "import pull requests from GitHub"
@@ -138,6 +142,7 @@ TRIAGE_PRS = "triage pull request comments"
 EXPLAIN_DIFFS = "explain pull request diffs"
 CHECK_REQUIREMENTS = "check requirements"
 ASK_QUESTIONS = "ask questions"
+REBASE_PRS = "rebase pull requests"
 
 STEP_SETTINGS = {
     IMPORT_TICKETS: ("LINEAR_API_KEY", "LINEAR_ASSIGNEE_EMAIL"),
@@ -147,12 +152,13 @@ STEP_SETTINGS = {
     EXPLAIN_DIFFS: ("CLAUDE_BIN", "REPO_DIRS", "CRON_WORK_DIR"),
     CHECK_REQUIREMENTS: ("CLAUDE_BIN", "REPO_DIRS"),
     ASK_QUESTIONS: ("CLAUDE_BIN", "REPO_DIRS"),
+    REBASE_PRS: ("GITHUB_USER", "GITHUB_REPOS", "REPO_DIRS", "CLAUDE_BIN", "CRON_WORK_DIR"),
 }
 
 REPO_DIRS_SETTING = "REPO_DIRS"
 
 # The steps that run a session inside a checkout. An entry naming a directory that is
-# not there stops these and only these; the rest of the run never touches a repo.
+# not there stops these and only these; an import never touches a repo.
 REPO_DIR_STEPS = [
     step for step, names in STEP_SETTINGS.items() if REPO_DIRS_SETTING in names
 ]
@@ -186,40 +192,42 @@ def unusable_repo_dirs() -> list[str]:
     return [path for path in settings.REPO_DIRS.values() if not Path(path).is_dir()]
 
 
-def repo_dir_steps(run: models.CronRun) -> list[str]:
-    """The checkout-bound steps this run would have done, in the order it runs them.
+def repo_dir_steps(steps: dict) -> list[str]:
+    """The checkout-bound steps among ``steps``, in the order the run does them.
 
-    Only the run's own kind counts: an explain-diffs run that stands down has not
-    skipped the pass's briefs, and an alert saying it had would send a human looking
-    for a pass that never ran.
+    Only the run's own steps count: a scheduled run that stands down has not skipped a
+    brief, and an alert saying it had would send a human looking for work nobody
+    asked for.
     """
-    return [step for step in steps_for(run) if step in REPO_DIR_STEPS]
+    return [step for step in steps if step in REPO_DIR_STEPS]
 
 
-def skip_unusable_repo_dirs(run: models.CronRun, unusable: list[str]) -> models.Alert:
+def skip_unusable_repo_dirs(
+    run: models.CronRun, steps: dict, unusable: list[str]
+) -> models.Alert:
     """Record, once for the run, that every checkout-bound step is standing down.
 
     Like any other bad config this must not raise and must never fall back to a guessed
     checkout, so the alert names the variable a human has to fix and the paths it points
     at nowhere. The steps share the one setting and would otherwise write the same
     sentence once each, so the alert is written for the run rather than per step, and
-    names only the steps of the run's own kind.
+    names only the steps this run was going to do.
     """
     return models.Alert.objects.create(
         kind=models.AlertKind.CRON_ERROR,
         cron_run=run,
         message=(
-            f"Skipped {', '.join(repo_dir_steps(run))}: {REPO_DIRS_SETTING} names "
+            f"Skipped {', '.join(repo_dir_steps(steps))}: {REPO_DIRS_SETTING} names "
             f"{', '.join(unusable)}, which is not a directory."
         ),
     )
 
 
 def fail_step(run: models.CronRun, step: str, error: Exception) -> models.Alert:
-    """Record that a step raised, so the rest of the pass can carry on.
+    """Record that a step raised, so the rest of the run can carry on.
 
     The cron runs unattended, so an outage at one source — Linear rejecting the key,
-    say — must not cost the whole pass. The alert quotes the error rather than
+    say — must not cost the whole run. The alert quotes the error rather than
     wording it ourselves, because the sender is the only one who knows what went
     wrong, and a human reading the alerts page needs that sentence to act on it.
     """
@@ -235,18 +243,16 @@ def check_new_tickets(run: models.CronRun) -> list[models.Ticket]:
 
     Open means backlog, Todo and started alike — anything but triage, done or cancelled
     (``linear.IGNORED_STATE_TYPES``). Triage is an inbox nobody has accepted yet, so it
-    is not our work until a person moves it on. The rest is taken because the tracker is meant to hold all of one person's live work, not
-    just the next column of it. What is *done* with a ticket still depends on its
-    column: only Todo is briefed (``briefs.tickets_needing_brief``), and the list page
-    hides the backlog unless asked. Both read the state the import stores on the
-    ticket, which is why an issue already tracked has that state refreshed here on
-    every pass — a ticket moved from Backlog to Todo has to be briefed without anybody
-    re-importing it. An issue in triage, finished, or assigned to someone else can still
-    be brought in by hand through ``POST /tickets/import``.
+    is not our work until a person moves it on. The rest is taken because the tracker
+    is meant to hold all of one person's live work, not just the next column of it. The
+    list page hides the backlog unless asked, and reads the state the import stores on
+    the ticket, which is why an issue already tracked has that state refreshed here on
+    every import. An issue in triage, finished, or assigned to someone else can still
+    be brought in by name through ``POST /tickets/import``.
 
-    The cron runs every fifteen minutes over the same issues, so the rules for an issue
-    already tracked, or raised by hand first, matter on every pass; they live in
-    ``linear_import.Importer`` because the manual import keeps them too.
+    Every import reads the same issues again, so the rules for an issue already
+    tracked, or raised by hand first, matter every time; they live in
+    ``linear_import.Importer`` because the import by URL keeps them too.
     """
     client = linear.LinearClient(settings.LINEAR_API_KEY)
     issues = client.assigned_open_issues(settings.LINEAR_ASSIGNEE_EMAIL)
@@ -264,7 +270,7 @@ def check_new_prs(run: models.CronRun) -> list[models.PullRequest]:
     """Import the open pull requests the configured user has in the watched repos.
 
     A pull request belongs to GitHub, not to this app, so the row is a cache: every
-    pass overwrites what GitHub currently says about it, keyed by the identity GitHub
+    import overwrites what GitHub currently says about it, keyed by the identity GitHub
     itself uses, ``(repo, number)``. Nothing a human put on the row is touched, since
     the values written here are exactly the ones ``gh`` printed.
 
@@ -329,36 +335,34 @@ STEP_NOUNS = {
     EXPLAIN_DIFFS: "explanation",
     CHECK_REQUIREMENTS: "requirement",
     ASK_QUESTIONS: "answer",
+    REBASE_PRS: "pull request",
 }
 
-# Each step of the pass, in the order it runs.
-PASS_STEPS = {
+# What an import does, in the order it runs.
+IMPORT_STEPS = {
     IMPORT_TICKETS: check_new_tickets,
-    # Briefs run after the import, so a ticket born in this pass is briefed in it too.
-    WRITE_BRIEFS: briefs.write_briefs,
-    # PRs come last: they are read against the tickets this pass already knows about.
+    # PRs come last: they are read against the tickets this import already knows about.
     IMPORT_PRS: check_new_prs,
-    # Triage runs on what the import just read, so a comment written since the last
-    # pass is answered in the pass that first saw it.
-    TRIAGE_PRS: triage.triage_pull_requests,
 }
 
-# The explain-diffs run is one step: it runs every minute, and anything more than
-# checking the marked PRs would be work the pass already does every fifteen.
-EXPLAIN_DIFFS_STEPS = {
-    EXPLAIN_DIFFS: diff_explanations.explain_diffs,
-}
-
-STEPS_BY_KIND = {
-    models.CronRunKind.PASS: PASS_STEPS,
-    models.CronRunKind.EXPLAIN_DIFFS: EXPLAIN_DIFFS_STEPS,
+# What the minute's tick can owe, in the order it runs: the step, and how it tells
+# whether it has anything to do right now. A step with nothing due is left out of the
+# run altogether, so an hourly explanation falling due does not get triage's settings
+# checked — and its missing ones alerted — on a run that had no triage to do.
+#
+# Explanations go first because that step begins with the commit ranges people asked
+# for: somebody pressed a button and is watching, and the run's one session allowance
+# must not be spent on standing schedules before their request is reached.
+SCHEDULED_STEPS = {
+    EXPLAIN_DIFFS: (diff_explanations.explain_scheduled, diff_explanations.work_due),
+    TRIAGE_PRS: (triage.triage_scheduled, triage.work_due),
 }
 
 # The one step an on-demand run does, by the automation it was asked for. Each goes by
-# the name of the clock-driven step it is a single ticket's worth of, so it is checked
-# against the same settings and reads the same in an alert. The two ticket checks have
-# no clock-driven step to borrow a name from — nothing but a person ever starts them —
-# so they have steps of their own.
+# the name of the scheduled step it is a single ticket's worth of, so it is checked
+# against the same settings and reads the same in an alert. A brief and the two ticket
+# checks have no scheduled step to borrow a name from — nothing but a person ever
+# starts them — so they have steps of their own.
 ON_DEMAND_STEPS = {
     models.Automation.TICKET_BRIEF: (WRITE_BRIEFS, briefs.brief_on_demand),
     models.Automation.PR_TRIAGE: (TRIAGE_PRS, triage.triage_on_demand),
@@ -368,39 +372,75 @@ ON_DEMAND_STEPS = {
 }
 
 
-# What to do when a step stands down before it starts, for the steps whose work would
-# otherwise be asked for again at once. The explain-diffs trigger starts a run whenever a
-# marked PR is due, so a step that never ran would leave it due and repeat the same
-# skip alert every minute; deferring the due PRs makes it wait out their intervals.
-STAND_DOWN = {
-    EXPLAIN_DIFFS: diff_explanations.defer_due,
+# What a ``rebase_prs`` run does: the one global automation, over every open PR of
+# ``GITHUB_USER``. It reports its own summary ("2 rebased, 1 up to date, ...").
+REBASE_STEPS = {
+    REBASE_PRS: rebase_prs.rebase_open_prs,
 }
 
 
+# What to do when a scheduled step stands down before it starts. The tick starts a run
+# whenever something is due, so a step that never ran would leave its work due and
+# repeat the same skip alert every minute; standing down gives the due schedules their
+# turn, so they wait for their next slot.
+STAND_DOWN = {
+    TRIAGE_PRS: triage.stand_down,
+    EXPLAIN_DIFFS: diff_explanations.stand_down,
+}
+
+
+def work_due(now) -> bool:
+    """Whether a scheduled run would have anything to do right now.
+
+    This is what the tick asks before it records a run: a row per minute that says
+    "nothing was due" would bury the runs that did something.
+    """
+    return any(is_due(now) for _do_step, is_due in SCHEDULED_STEPS.values())
+
+
 def steps_for(run: models.CronRun) -> dict:
-    """The steps a run of this kind does, in order."""
+    """The steps this run does, in order.
+
+    A scheduled run's steps are the ones with work due when it is asked, so this is
+    read once per run (``execute``) and not again after the work has been done.
+    """
     if run.kind == models.CronRunKind.ON_DEMAND:
         step, do_step = ON_DEMAND_STEPS[run.automation]
         return {step: do_step}
-    return STEPS_BY_KIND[run.kind]
+    if run.kind == models.CronRunKind.IMPORT:
+        return IMPORT_STEPS
+    if run.kind == models.CronRunKind.REBASE_PRS:
+        return REBASE_STEPS
+    now = timezone.now()
+    return {
+        step: do_step
+        for step, (do_step, is_due) in SCHEDULED_STEPS.items()
+        if is_due(now)
+    }
 
 
 def stand_down(run: models.CronRun, step: str) -> None:
     """Settle the work of a step that could not start, where leaving it would repeat.
 
-    Only the clock-driven kinds have such work. An on-demand run that stands down has
-    left nothing due behind it — the person asks again once the config is fixed — and
-    must not defer the PRs the minute cron is still owed.
+    Only a scheduled run has such work. An on-demand run that stands down has left
+    nothing due behind it — the person asks again once the config is fixed — and must
+    not use up the turn of schedules the tick is still owed.
+
+    A ``rebase_prs`` run that stands down gives the global schedule its turn if its
+    slot has come (``global_automations.advance_if_due``); the tick has normally done so
+    already when it started the run.
     """
-    if run.kind != models.CronRunKind.ON_DEMAND and step in STAND_DOWN:
+    if run.kind == models.CronRunKind.SCHEDULED and step in STAND_DOWN:
         STAND_DOWN[step](run)
+    if run.kind == models.CronRunKind.REBASE_PRS:
+        global_automations.advance_if_due(models.GlobalAutomationKind.REBASE_PRS)
 
 
 def counted(count: int, noun: str) -> str:
     """``count`` of ``noun``, worded the way a person would say it.
 
     The summary is read as a sentence, so "1 tickets" would read as a bug in this app
-    rather than as a quiet pass.
+    rather than as a quiet run.
     """
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
@@ -408,21 +448,23 @@ def counted(count: int, noun: str) -> str:
 def execute(run: models.CronRun) -> models.CronRun:
     """Do the run's work, then close it out.
 
-    Which work is decided by the run's ``kind``: a pass does its four steps, an
-    explain-diffs run its one, an on-demand run the one it was asked for. Everything
-    below holds for all three.
+    Which work is decided by the run's ``kind``: a scheduled run does the steps that
+    have something due, an import its two, an on-demand run the one it was asked for.
+    Everything below holds for all three.
 
     Each step is checked against its config first; an unconfigured step is skipped and
-    the pass carries on, so one missing variable never costs the whole run. A checkout
+    the run carries on, so one missing variable never costs the whole run. A checkout
     that is named but not there is the same kind of fault, and is settled once for the
-    pass because the steps that need one all read the same setting. A step that
+    run because the steps that need one all read the same setting. A step that
     raises is isolated the same way: the failure becomes an alert and the next step still
-    gets its turn. The run itself is recorded either way, which is what makes a "nothing
+    gets its turn. In a scheduled run, a step that was skipped or that raised is also
+    stood down, so its due schedules wait for their next slot: the tick comes every
+    minute, and what is wrong now is very likely still wrong then. The run itself is recorded either way, which is what makes a "nothing
     to do" cron distinguishable from one that never started.
 
     Each step that ran says how much it dealt with, and those counts become the run's
     ``summary`` — the one line the header shows for the last run, so it has to answer
-    "what did that pass do?" without opening anything. A step that was skipped or that
+    "what did that run do?" without opening anything. A step that was skipped or that
     failed is left out of it: it dealt with nothing, and the alert it already wrote is
     where its reason belongs.
     """
@@ -430,7 +472,7 @@ def execute(run: models.CronRun) -> models.CronRun:
     steps = steps_for(run)
     unusable = unusable_repo_dirs() if any(step in REPO_DIR_STEPS for step in steps) else []
     if unusable:
-        skip_unusable_repo_dirs(run, unusable)
+        skip_unusable_repo_dirs(run, steps, unusable)
     for step, do_step in steps.items():
         missing = missing_settings(step)
         if missing:
@@ -442,8 +484,16 @@ def execute(run: models.CronRun) -> models.CronRun:
             done = do_step(run)
         except Exception as error:  # any failure here belongs to this step, not the run
             fail_step(run, step, error)
+            # What the step had not reached is still due, and the next minute's tick
+            # would walk into the same failure and write the same alert. Standing the
+            # step down makes it wait for its next slot instead.
+            stand_down(run, step)
         else:
-            dealt_with.append(counted(len(done), STEP_NOUNS[step]))
+            # A step that reports more than one count words its own line.
+            summary = getattr(done, "summary", None)
+            dealt_with.append(
+                summary if summary is not None else counted(len(done), STEP_NOUNS[step])
+            )
 
     run.status = models.CronRunStatus.FINISHED
     run.summary = ", ".join(dealt_with)

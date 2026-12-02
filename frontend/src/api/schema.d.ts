@@ -17,9 +17,9 @@ export interface paths {
          *
          *     ``backlog`` is about the column the ticket's Linear issue sits in: ``false`` hides
          *     the tickets whose issue is in Linear's backlog, ``true`` shows only those, and
-         *     leaving it out shows everything. The cron imports the backlog so a move to Todo is
-         *     noticed, but a backlog ticket is not work anybody should pick up yet, so the list
-         *     page asks for ``false`` by default. A ticket that never came from Linear has no
+         *     leaving it out shows everything. An import takes the backlog too, but a backlog
+         *     ticket is not work anybody should pick up yet, so the list page asks for ``false``
+         *     by default. A ticket that never came from Linear has no
          *     column, so it is never backlog.
          */
         get: operations["tracker_api_tickets_list_tickets"];
@@ -45,18 +45,18 @@ export interface paths {
          * Import Tickets
          * @description Import the Linear issues these URLs point at, whatever state they are in.
          *
-         *     The cron only sweeps open issues assigned to one person, so this is how a finished
-         *     issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
+         *     The header's import only reads open issues assigned to one person, so this is how a
+         *     finished issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
          *     order given: ``imported``, ``adopted`` (a hand-raised ticket gained its Linear
          *     link), ``exists``, ``invalid_url`` or ``not_found``. A URL given twice is answered
          *     once. When Linear itself cannot be reached no URL is to blame, so the whole call
          *     answers 502, and the transaction takes back what earlier URLs had imported: a
          *     caller who sees an error can send the same list again.
          *
-         *     ``automations`` sets the switches a ticket this call creates is born with, in the
-         *     same transaction, so the cron cannot brief a ticket in the gap before a person
-         *     reaches its page. Each switch that is off is a timeline entry by the named actor.
-         *     A ticket that was ``adopted`` or already ``exists`` keeps the switches it has.
+         *     ``automations`` switches schedules on for a ticket this call creates, each at its
+         *     default expression, in the same transaction. Each one switched on is a timeline
+         *     entry by the named actor. A ticket that was ``adopted`` or already ``exists``
+         *     keeps the schedules it has.
          *
          *     ``working_directory`` is the checkout a ticket this call creates runs its sessions
          *     in (see ``services.sessions.directory_for``). It must be a directory on this
@@ -171,13 +171,17 @@ export interface paths {
         head?: never;
         /**
          * Set Automations
-         * @description Switch what the cron does to this ticket on its own, one key per automation.
+         * @description Set when each automation runs on this ticket by itself, one key per automation.
          *
-         *     Every automation is on until it is switched off here. Off is read by the cron's own
-         *     steps (``services.automations``): the ticket is passed over for that one job and
-         *     everything else about it carries on. It is a ticket write like any other — it names
-         *     its actor, and each switch that moved is a timeline entry — so "why was this never
-         *     triaged?" has an answer on the ticket itself.
+         *     Each key takes an ``enabled`` and/or a ``cron``; whatever is left out is left as it
+         *     is. Every schedule is off until it is turned on here. The answer's ``automations``
+         *     carries the next three times each schedule will fire, worked out from now: turning
+         *     one on, or changing its expression, makes it wait for its next slot rather than
+         *     run this minute.
+         *
+         *     A ``cron`` that cannot be scheduled answers 422 with the reason. It is a ticket
+         *     write like any other — it names its actor, and each thing that moved is a timeline
+         *     entry — so "why was this never triaged?" has an answer on the ticket itself.
          */
         patch: operations["tracker_api_tickets_set_automations"];
         trace?: never;
@@ -193,21 +197,22 @@ export interface paths {
         put?: never;
         /**
          * Run Automation
-         * @description Run one automation on this ticket now, instead of waiting for the cron to.
+         * @description Run one automation on this ticket now, instead of waiting for its schedule.
          *
          *     202 when this call started the run, 200 when one was already going for this ticket
          *     and automation and the call joined it; either way the answer is the ticket, whose
          *     ``automation_runs`` shows the run in flight. The work is done by a detached worker
          *     (``services.on_demand``), so a caller follows it by re-reading the ticket.
          *
-         *     The ticket's switch for the automation is not consulted — it is for what the cron
-         *     does unasked. What is run, per automation:
+         *     The ticket's schedule for the automation is not consulted — it is for what the
+         *     clock does unasked. What is run, per automation:
          *
-         *     * ``ticket_brief``: a fresh brief, replacing the one the ticket has.
-         *     * ``pr_triage``: a triage of each open pull request with a comment nobody answered,
-         *       after re-reading its comments from GitHub.
+         *     * ``ticket_brief``: a fresh brief, replacing the one the ticket has. This is the
+         *       only way a brief is written; it has no schedule.
+         *     * ``pr_triage``: a triage of each open pull request with a comment no triage has
+         *       judged and nobody answered, after re-reading its comments from GitHub.
          *     * ``explain_diff``: a fresh explanation of each open pull request, whether or not
-         *       it has an interval and whether or not its head has moved.
+         *       its head has moved since the last one.
          *
          *     400, with the reason as ``detail``, when there is nothing the run could work on: a
          *     brief for a ticket with no Linear issue, a triage or an explanation for a ticket
@@ -215,7 +220,7 @@ export interface paths {
          *
          *     Like a commit range asked for by hand, this is a request to the tracker rather than
          *     a fact about the work, so no actor is named and no timeline entry is written; what
-         *     the run decides is written by its own session, as when the cron starts it.
+         *     the run decides is written by its own session, as when the clock starts it.
          */
         post: operations["tracker_api_tickets_run_automation"];
         delete?: never;
@@ -460,7 +465,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/crons/run": {
+    "/api/crons/tick": {
         parameters: {
             query?: never;
             header?: never;
@@ -470,28 +475,37 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Run
-         * @description Record the pass here, then let a detached worker do it (§4 C5.1, C5.2).
+         * Tick
+         * @description The clock: run whatever has fallen due this minute.
          *
-         *     A cron pass talks to Linear, GitHub and Claude Code and takes minutes, which is far
-         *     longer than a request should hold and longer than the autoreloading web process can
-         *     promise to live. So the answer is 202 with a run that is already ``running``: the
-         *     work has been accepted and started elsewhere, and ``GET /crons/summary`` is how the
-         *     caller follows it.
+         *     This is the one endpoint a system cron line hits, once a minute. It asks which
+         *     tickets have a schedule whose slot has come (``services.automations``) and whether
+         *     a commit range is waiting to be explained, and when there is anything, a detached
+         *     worker does it: 202 with the run it started.
          *
-         *     Only one pass runs at a time. A caller that arrives while one is in flight is not
-         *     doing anything wrong, so it joins that run with 200 and no second worker is started;
-         *     202 is kept for "I started one". ``start_or_join`` is where that lives, because the
-         *     explain-diffs trigger keeps the same promise.
+         *     When nothing is due there is nothing for a run to do, and it answers 204 without
+         *     recording one. A row per minute that says "nothing was due" would bury the runs
+         *     that did something, and the history is where a person goes to find those.
+         *
+         *     Only one scheduled run works at a time. A tick that arrives while the last one is
+         *     still going joins it with 200, before anything is counted, and starts nothing; what
+         *     has fallen due meanwhile stays due, and the first tick after the run ends takes it.
+         *
+         *     The same tick is also the clock of the global automations: when the nightly rebase
+         *     schedule has come it starts (or joins) a ``rebase_prs`` run too, alongside whatever
+         *     the scheduled kind does — they are different kinds, so neither waits for the other.
+         *     A rebase slot more than ``MISSED_SLOT_GRACE`` old (the machine was asleep at 3 AM)
+         *     is not run; the schedule just moves to its next slot. The answer is the scheduled
+         *     run when there is one, else the rebase run, else 204.
          */
-        post: operations["tracker_api_crons_start_run"];
+        post: operations["tracker_api_crons_tick"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/crons/explain-diffs/run": {
+    "/api/crons/import": {
         parameters: {
             query?: never;
             header?: never;
@@ -501,20 +515,21 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Explain Diffs Run
-         * @description Check the PRs someone asked to have explained, when any of them is due.
+         * Start Import
+         * @description Read Linear and GitHub for new tickets and pull requests, because a person asked.
          *
-         *     This is meant to be hit every minute by a system cron line, so it answers the way a
-         *     pass trigger does — 202 with a run it started, 200 with the one already in flight —
-         *     with one addition: when no marked PR's interval has run out and no commit range is
-         *     waiting to be explained there is nothing for a run to do, and it answers 204 without
-         *     recording one. A row per minute that says "nothing was due" would bury the runs that
-         *     did something, and the history is where a person goes to find those.
+         *     No clock does this: it is the header's button. It records the run here, then lets
+         *     a detached worker do it (§4 C5.1, C5.2). An import talks to Linear and GitHub and
+         *     can take longer than a request should hold, and longer than the autoreloading web
+         *     process can promise to live. So the answer is 202 with a run that is already
+         *     ``running``: the work has been accepted and started elsewhere, and
+         *     ``GET /crons/summary`` is how the caller follows it.
          *
-         *     A run already in flight is joined before anything is counted, so a long explanation
-         *     is followed rather than doubled, whether or not more PRs have fallen due behind it.
+         *     Only one import runs at a time. A caller that arrives while one is in flight is not
+         *     doing anything wrong, so it joins that run with 200 and no second worker is started;
+         *     202 is kept for "I started one".
          */
-        post: operations["tracker_api_crons_start_explain_diffs_run"];
+        post: operations["tracker_api_crons_start_import"];
         delete?: never;
         options?: never;
         head?: never;
@@ -530,11 +545,11 @@ export interface paths {
         };
         /**
          * Crons Summary
-         * @description What the header shows: whether a pass is in flight, and what the last one did.
+         * @description What the header shows: whether an import is in flight, and what the last one did.
          *
-         *     Only passes count. The explain-diffs run fires every minute a marked PR is due, and
-         *     a header that reported it would read "running" for most of the day and hide the
-         *     pass a person pressed the button to start.
+         *     Only imports count. A scheduled run starts whenever a ticket falls due, and a header
+         *     that reported those would read "running" for much of the day and hide the import a
+         *     person pressed the button to start.
          */
         get: operations["tracker_api_crons_crons_summary"];
         put?: never;
@@ -719,35 +734,6 @@ export interface paths {
         patch: operations["tracker_api_pull_requests_patch_pull_request"];
         trace?: never;
     };
-    "/api/pull-requests/{pull_request_id}/explain-diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /**
-         * Set Explain Diff Interval
-         * @description Say how often this PR's diff should be explained, or stop it with ``null``.
-         *
-         *     This is a setting on how the tracker watches a PR, not a fact about the work, so no
-         *     actor is asked for and no timeline entry is written: the ticket's history is about
-         *     the ticket, and "explain this every ten minutes" changes nothing a reader of that
-         *     history needs to know.
-         *
-         *     The last check is forgotten along with the old interval, so a PR that was just
-         *     switched on — or whose interval was shortened — is looked at on the next tick of
-         *     the explain-diffs cron rather than whenever the old interval would have run out.
-         */
-        put: operations["tracker_api_pull_requests_set_explain_diff_interval"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/pull-requests/{pull_request_id}/commits": {
         parameters: {
             query?: never;
@@ -793,15 +779,15 @@ export interface paths {
          * Request Commit Explanation
          * @description Ask for the change from ``base_sha`` to ``head_sha`` to be explained.
          *
-         *     201 with a new ``pending`` row the explain-diffs cron will pick up; 200 with the row
+         *     201 with a new ``pending`` row the next minute's tick will pick up; 200 with the row
          *     that already covers exactly this range, so pressing the button twice never pays for
          *     a second session. A range that failed is put back to ``pending`` by asking again,
          *     which is how a person retries. 400 when the range is not one that can be explained
          *     — see ``commit_ranges.validated_range`` — with a message that says why; 502 when
          *     GitHub cannot be asked.
          *
-         *     Like the explain-diff interval this is a request about how the tracker reads a PR,
-         *     not a fact about the work, so no actor is asked for and no timeline entry is written.
+         *     This is a request about how the tracker reads a PR, not a fact about the work, so no
+         *     actor is asked for and no timeline entry is written.
          */
         post: operations["tracker_api_pull_requests_request_commit_explanation"];
         delete?: never;
@@ -827,6 +813,79 @@ export interface paths {
         get: operations["tracker_api_worktrees_list_worktrees"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/automations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Automations
+         * @description Every global automation: what it does, its schedule, and its last run.
+         *
+         *     These are about all of one person's work rather than one ticket — today only
+         *     ``rebase_prs``, the nightly rebase of every open PR onto main. Each is off until a
+         *     person turns it on.
+         */
+        get: operations["tracker_api_automations_list_automations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/automations/{automation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Set Automation
+         * @description Turn a global automation on or off, or change when it fires.
+         *
+         *     Turning it on, or changing ``cron`` while it is on, makes it wait for its next slot
+         *     from now rather than run this minute; turning it off clears the slot. A ``cron``
+         *     that cannot be scheduled answers 422 with the reason, and ``null`` is refused.
+         */
+        patch: operations["tracker_api_automations_set_automation"];
+        trace?: never;
+    };
+    "/api/automations/{automation}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Automation
+         * @description Run a global automation now, whatever its schedule says.
+         *
+         *     202 with the run when this call started it, 200 with the run already in flight
+         *     when there was one; a detached worker does the work, and ``GET /automations``
+         *     (``running``, ``last_run``) is how a caller follows it. The schedule is neither
+         *     consulted nor moved: it works when the automation is off.
+         */
+        post: operations["tracker_api_automations_run_automation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1032,19 +1091,32 @@ export interface components {
             explain_diff: components["schemas"]["AutomationRun"] | null;
         };
         /**
-         * TicketAutomations
-         * @description Which of the cron's automations are on for a ticket: one field per ``Automation``.
+         * TicketAutomationSchedule
+         * @description When one automation runs on a ticket by itself.
          *
-         *     All ``true`` until a person switches one off. Off means the cron passes this ticket
-         *     over for that job; nothing is dropped, so switching it back on picks the work up.
+         *     ``cron`` is five fields (minute hour day-of-month month day-of-week) read in
+         *     ``CRON_TIME_ZONE``. It is always there, on or off: a schedule nobody has touched
+         *     carries the default it would start with. ``next_runs`` is the next three times it
+         *     will fire, soonest first, and is empty while ``enabled`` is false.
+         */
+        TicketAutomationSchedule: {
+            /** Enabled */
+            enabled: boolean;
+            /** Cron */
+            cron: string;
+            /** Next Runs */
+            next_runs: string[];
+        };
+        /**
+         * TicketAutomations
+         * @description The schedule of each automation a ticket can have on a clock.
+         *
+         *     Every one is off until a person turns it on. A brief is not here: it has no
+         *     schedule, and is written only when somebody asks for it.
          */
         TicketAutomations: {
-            /** Ticket Brief */
-            ticket_brief: boolean;
-            /** Pr Triage */
-            pr_triage: boolean;
-            /** Explain Diff */
-            explain_diff: boolean;
+            pr_triage: components["schemas"]["TicketAutomationSchedule"];
+            explain_diff: components["schemas"]["TicketAutomationSchedule"];
         };
         /**
          * TicketBrief
@@ -1283,13 +1355,12 @@ export interface components {
         };
         /**
          * TicketAutomationSwitches
-         * @description Switches named per key; one left out is not spoken for.
+         * @description Which schedules a ticket is born with switched on, at their default expression.
          *
-         *     A switch is on or off, so ``null`` is refused rather than read as either.
+         *     A switch is on or off, so ``null`` is refused rather than read as either; one left
+         *     out is off, like every schedule nobody has touched.
          */
         TicketAutomationSwitches: {
-            /** Ticket Brief */
-            ticket_brief?: boolean | null;
             /** Pr Triage */
             pr_triage?: boolean | null;
             /** Explain Diff */
@@ -1297,12 +1368,13 @@ export interface components {
         };
         /**
          * TicketImportIn
-         * @description The Linear URLs to import and, optionally, the switches a new ticket is born with.
+         * @description The Linear URLs to import and, optionally, the schedules a new ticket starts with.
          *
-         *     ``automations`` is how a ticket is kept out of a cron job from its first moment:
-         *     set afterwards, a switch races the next pass, which may already have started the
-         *     brief. A key left out stays on, as for any new ticket. Naming a switch is a ticket
-         *     write like the PATCH that moves one later, so it names its actor.
+         *     ``automations`` switches a new ticket's schedules on as it is created, each at its
+         *     default expression, so a person importing a ticket they are about to work on does
+         *     not have to open it to start its triage. A key left out stays off, as for any new
+         *     ticket. Naming a switch is a ticket write like the PATCH that sets a schedule
+         *     later, so it names its actor.
          *
          *     ``working_directory`` is the checkout a new ticket's sessions run in: an absolute
          *     path (``~`` is expanded) to a directory on this machine. Left out or blank, the
@@ -1370,31 +1442,40 @@ export interface components {
             actor_session_id: string;
         };
         /**
+         * TicketAutomationScheduleIn
+         * @description What to change about one schedule; a key left out is left as it is.
+         *
+         *     ``cron`` is checked here, so an expression that could never fire is refused with
+         *     the reason while the person who typed it is still looking at the field.
+         */
+        TicketAutomationScheduleIn: {
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Cron */
+            cron?: string | null;
+        };
+        /**
          * TicketAutomationsIn
-         * @description The switches to move, per key; one left out is left as it is.
+         * @description The schedules to change, per automation; one left out is left as it is.
          */
         TicketAutomationsIn: {
-            /** Ticket Brief */
-            ticket_brief?: boolean | null;
-            /** Pr Triage */
-            pr_triage?: boolean | null;
-            /** Explain Diff */
-            explain_diff?: boolean | null;
+            pr_triage?: components["schemas"]["TicketAutomationScheduleIn"] | null;
+            explain_diff?: components["schemas"]["TicketAutomationScheduleIn"] | null;
             /** Actor Session Id */
             actor_session_id: string;
         };
         /**
          * Automation
-         * @description What the cron does to a ticket unasked, each of which one ticket can switch off.
+         * @description The jobs this app can run a session for on one ticket.
          *
-         *     The cron treats every ticket alike, and that is wrong for some of them: a ticket
-         *     somebody else is really driving does not want its review comments triaged, and one
-         *     that is understood already does not want a paid brief. So each automation has a
-         *     switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+         *     Two of them can be put on a clock (``SCHEDULED_AUTOMATIONS``): triaging the review
+         *     comments on the ticket's pull requests, and explaining their diffs. Each has a
+         *     schedule per ticket (``AutomationSchedule``), off until a person turns it on, and
+         *     the every-minute tick runs the ones that have fallen due. A brief has no schedule:
+         *     it is written when a person asks, and only then.
          *
-         *     Only standing work is listed here — what happens because a clock ticked. Something
-         *     a person asks for by name (a commit range explained, a Linear URL imported) is not
-         *     an automation and has no switch: asking was the request.
+         *     All three can be asked for by name on one ticket (an ``on_demand`` run), whatever
+         *     its schedules say: asking was the request.
          * @enum {string}
          */
         Automation: "ticket_brief" | "pr_triage" | "explain_diff";
@@ -1419,7 +1500,7 @@ export interface components {
          *
          *     ``requirements`` judges each of the ticket's requirements against the code as it
          *     stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
-         *     no clock ever runs them, so there is no switch to turn off. They share the
+         *     no clock ever runs them, so there is no schedule to set. They share the
          *     automations' on-demand machinery all the same — a button, an ``on_demand``
          *     ``CronRun`` naming the ticket and the check, a detached worker — because a session
          *     takes minutes whoever asked for it.
@@ -1531,7 +1612,7 @@ export interface components {
          * SessionPurpose
          * @enum {string}
          */
-        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation" | "requirements_check" | "ticket_questions";
+        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation" | "requirements_check" | "ticket_questions" | "pr_rebase";
         /**
          * SessionStatus
          * @enum {string}
@@ -1612,18 +1693,23 @@ export interface components {
          * CronRunKind
          * @description Which of the cron's jobs a run is.
          *
-         *     ``pass`` is the fifteen-minute pass over Linear and GitHub. ``explain_diffs`` is the
-         *     minute-by-minute check of the pull requests someone asked to have explained. They
-         *     are separate kinds rather than one pass because they run on different clocks: a
-         *     minute cron that had to wait out a pass would miss its minute, and a pass that had
-         *     to wait for an explanation would skip a quarter hour.
+         *     ``scheduled`` is the clock: a system cron line hits ``POST /crons/tick`` every
+         *     minute, and a run is started when a ticket's schedule has fallen due or a commit
+         *     range is waiting to be explained. ``import`` reads Linear and GitHub for new
+         *     tickets and pull requests, and only ever happens because a person pressed the
+         *     button. They are separate kinds so an import in flight never makes the clock miss
+         *     its minute, nor the other way round.
          *
-         *     ``on_demand`` is neither clock: one automation run on one ticket because a person
-         *     pressed its button. The run names both (``CronRun.ticket``, ``CronRun.automation``)
-         *     and does that one job for that one ticket, whatever the ticket's switches say.
+         *     ``on_demand`` is one automation run on one ticket because a person pressed its
+         *     button. The run names both (``CronRun.ticket``, ``CronRun.automation``) and does
+         *     that one job for that one ticket, whatever the ticket's schedules say.
+         *
+         *     ``rebase_prs`` rebases every open pull request of ``GITHUB_USER`` onto ``main``. The
+         *     tick starts one when the global schedule falls due, and a person can start one by
+         *     hand; either way it is single flight like the other non-ticket kinds.
          * @enum {string}
          */
-        CronRunKind: "pass" | "explain_diffs" | "on_demand";
+        CronRunKind: "import" | "scheduled" | "on_demand" | "rebase_prs";
         /**
          * CronRunTrigger
          * @enum {string}
@@ -1631,7 +1717,7 @@ export interface components {
         CronRunTrigger: "api" | "command";
         /**
          * CronsSummary
-         * @description What the header needs to show a run in flight and what the last one did.
+         * @description What the header needs to show an import in flight and what the last one did.
          */
         CronsSummary: {
             /** Running */
@@ -1664,7 +1750,7 @@ export interface components {
          * AlertKind
          * @enum {string}
          */
-        AlertKind: "new_ticket" | "pr_triaged" | "pr_unlinked" | "cron_error";
+        AlertKind: "new_ticket" | "pr_triaged" | "pr_unlinked" | "cron_error" | "pr_rebase_failed";
         /**
          * PullRequestRef
          * @description Just enough of a pull request to render a link to it.
@@ -1745,8 +1831,6 @@ export interface components {
             last_triage_session?: components["schemas"]["Actor"] | null;
             /** Last Pushed At */
             last_pushed_at?: string | null;
-            /** Explain Diff Interval Minutes */
-            explain_diff_interval_minutes?: number | null;
             explanation?: components["schemas"]["DiffExplanationRef"] | null;
         };
         /**
@@ -1758,18 +1842,6 @@ export interface components {
             ticket_id: number;
             /** Actor Session Id */
             actor_session_id: string;
-        };
-        /**
-         * ExplainDiffIn
-         * @description How often a person wants a PR's diff explained, or ``null`` to stop.
-         *
-         *     A whole number of minutes, at least one: the cron that acts on it runs once a
-         *     minute, so anything finer could never be honoured, and zero would mean "always"
-         *     rather than "off" — which is what ``null`` is for.
-         */
-        ExplainDiffIn: {
-            /** Interval Minutes */
-            interval_minutes: number | null;
         };
         /**
          * CommitRangeExplanation
@@ -1805,7 +1877,7 @@ export interface components {
          * CommitRangeExplanationStatus
          * @description Where one asked-for explanation of a commit range has got to.
          *
-         *     ``pending`` is a request nobody has picked up; the explain-diffs cron takes those.
+         *     ``pending`` is a request nobody has picked up; the next minute's tick takes those.
          *     ``running`` has a session working on it. ``done`` has a file to read. ``failed`` is
          *     a run that died or never could start, and is what a retry resets to ``pending``.
          * @enum {string}
@@ -1892,6 +1964,59 @@ export interface components {
             default_directory: string;
             /** Worktrees */
             worktrees: components["schemas"]["Worktree"][];
+        };
+        /**
+         * GlobalAutomation
+         * @description One automation that is about all of one person's work, and its one schedule.
+         *
+         *     ``cron`` is five fields read in ``CRON_TIME_ZONE``, always present; one nobody has
+         *     set carries its default. ``next_runs`` is the next three slots, soonest first, and
+         *     empty while ``enabled`` is false. ``last_run`` is the newest run of this automation
+         *     (whether the clock or a person started it) and ``running`` whether one is in flight.
+         */
+        GlobalAutomation: {
+            automation: components["schemas"]["GlobalAutomationKind"];
+            /** Label */
+            label: string;
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Cron */
+            cron: string;
+            /** Next Runs */
+            next_runs: string[];
+            last_run: components["schemas"]["CronRun"] | null;
+            /** Running */
+            running: boolean;
+        };
+        /**
+         * GlobalAutomationKind
+         * @description The jobs this app can put on a clock for all of one person's work, not one ticket.
+         *
+         *     ``rebase_prs`` brings every open pull request ``GITHUB_USER`` has in
+         *     ``GITHUB_REPOS`` up to date with the newest ``main``, one at a time, with a session
+         *     resolving any conflicts. It is about every PR at once, so it has one schedule
+         *     (``GlobalAutomationSchedule``) rather than one per ticket, and its runs are a kind of
+         *     their own (``CronRunKind.REBASE_PRS``).
+         *
+         *     Named ``...Kind`` rather than ``GlobalAutomation`` because the API's schema for one
+         *     of these already has that name, and OpenAPI has only one namespace for both.
+         * @enum {string}
+         */
+        GlobalAutomationKind: "rebase_prs";
+        /**
+         * GlobalAutomationIn
+         * @description What to change about a global automation's schedule; a key left out is kept.
+         *
+         *     ``null`` is refused, and a ``cron`` that could never fire answers 422 with the
+         *     reason, exactly as on a ticket's schedule.
+         */
+        GlobalAutomationIn: {
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Cron */
+            cron?: string | null;
         };
     };
     responses: never;
@@ -2156,16 +2281,16 @@ export interface operations {
             path: {
                 ticket_id: number;
                 /**
-                 * @description What the cron does to a ticket unasked, each of which one ticket can switch off.
+                 * @description The jobs this app can run a session for on one ticket.
                  *
-                 *     The cron treats every ticket alike, and that is wrong for some of them: a ticket
-                 *     somebody else is really driving does not want its review comments triaged, and one
-                 *     that is understood already does not want a paid brief. So each automation has a
-                 *     switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+                 *     Two of them can be put on a clock (``SCHEDULED_AUTOMATIONS``): triaging the review
+                 *     comments on the ticket's pull requests, and explaining their diffs. Each has a
+                 *     schedule per ticket (``AutomationSchedule``), off until a person turns it on, and
+                 *     the every-minute tick runs the ones that have fallen due. A brief has no schedule:
+                 *     it is written when a person asks, and only then.
                  *
-                 *     Only standing work is listed here — what happens because a clock ticked. Something
-                 *     a person asks for by name (a commit range explained, a Linear URL imported) is not
-                 *     an automation and has no switch: asking was the request.
+                 *     All three can be asked for by name on one ticket (an ``on_demand`` run), whatever
+                 *     its schedules say: asking was the request.
                  */
                 automation: "ticket_brief" | "pr_triage" | "explain_diff";
             };
@@ -2306,7 +2431,7 @@ export interface operations {
                  *
                  *     ``requirements`` judges each of the ticket's requirements against the code as it
                  *     stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
-                 *     no clock ever runs them, so there is no switch to turn off. They share the
+                 *     no clock ever runs them, so there is no schedule to set. They share the
                  *     automations' on-demand machinery all the same — a button, an ``on_demand``
                  *     ``CronRun`` naming the ticket and the check, a detached worker — because a session
                  *     takes minutes whoever asked for it.
@@ -2525,36 +2650,7 @@ export interface operations {
             };
         };
     };
-    tracker_api_crons_start_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CronRun"];
-                };
-            };
-            /** @description Accepted */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CronRun"];
-                };
-            };
-        };
-    };
-    tracker_api_crons_start_explain_diffs_run: {
+    tracker_api_crons_tick: {
         parameters: {
             query?: never;
             header?: never;
@@ -2587,6 +2683,35 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    tracker_api_crons_start_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
+                };
             };
         };
     };
@@ -2806,32 +2931,6 @@ export interface operations {
             };
         };
     };
-    tracker_api_pull_requests_set_explain_diff_interval: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                pull_request_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ExplainDiffIn"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PullRequestItem"];
-                };
-            };
-        };
-    };
     tracker_api_pull_requests_list_commits: {
         parameters: {
             query?: {
@@ -2930,6 +3029,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Worktrees"];
+                };
+            };
+        };
+    };
+    tracker_api_automations_list_automations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalAutomation"][];
+                };
+            };
+        };
+    };
+    tracker_api_automations_set_automation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The jobs this app can put on a clock for all of one person's work, not one ticket.
+                 *
+                 *     ``rebase_prs`` brings every open pull request ``GITHUB_USER`` has in
+                 *     ``GITHUB_REPOS`` up to date with the newest ``main``, one at a time, with a session
+                 *     resolving any conflicts. It is about every PR at once, so it has one schedule
+                 *     (``GlobalAutomationSchedule``) rather than one per ticket, and its runs are a kind of
+                 *     their own (``CronRunKind.REBASE_PRS``).
+                 *
+                 *     Named ``...Kind`` rather than ``GlobalAutomation`` because the API's schema for one
+                 *     of these already has that name, and OpenAPI has only one namespace for both.
+                 */
+                automation: "rebase_prs";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GlobalAutomationIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalAutomation"];
+                };
+            };
+        };
+    };
+    tracker_api_automations_run_automation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The jobs this app can put on a clock for all of one person's work, not one ticket.
+                 *
+                 *     ``rebase_prs`` brings every open pull request ``GITHUB_USER`` has in
+                 *     ``GITHUB_REPOS`` up to date with the newest ``main``, one at a time, with a session
+                 *     resolving any conflicts. It is about every PR at once, so it has one schedule
+                 *     (``GlobalAutomationSchedule``) rather than one per ticket, and its runs are a kind of
+                 *     their own (``CronRunKind.REBASE_PRS``).
+                 *
+                 *     Named ``...Kind`` rather than ``GlobalAutomation`` because the API's schema for one
+                 *     of these already has that name, and OpenAPI has only one namespace for both.
+                 */
+                automation: "rebase_prs";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRun"];
                 };
             };
         };

@@ -53,7 +53,8 @@ def test_is_loopback_rejects_a_hostname() -> None:
         ("get", "/api/crons/summary"),
         ("get", "/api/crons/runs"),
         ("get", "/api/alerts"),
-        ("post", "/api/crons/run"),
+        ("post", "/api/crons/import"),
+        ("post", "/api/crons/tick"),
     ],
 )
 def test_crons_and_alerts_endpoints_refuse_non_loopback_peers(method: str, path: str) -> None:

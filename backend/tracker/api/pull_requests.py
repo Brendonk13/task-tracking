@@ -61,30 +61,6 @@ def patch_pull_request(request, pull_request_id: int, payload: schemas.PullReque
     return pull_request
 
 
-@router.put("/{int:pull_request_id}/explain-diff", response=schemas.PullRequestItem)
-def set_explain_diff_interval(
-    request, pull_request_id: int, payload: schemas.ExplainDiffIn
-):
-    """Say how often this PR's diff should be explained, or stop it with ``null``.
-
-    This is a setting on how the tracker watches a PR, not a fact about the work, so no
-    actor is asked for and no timeline entry is written: the ticket's history is about
-    the ticket, and "explain this every ten minutes" changes nothing a reader of that
-    history needs to know.
-
-    The last check is forgotten along with the old interval, so a PR that was just
-    switched on — or whose interval was shortened — is looked at on the next tick of
-    the explain-diffs cron rather than whenever the old interval would have run out.
-    """
-    pull_request = get_object_or_404(_pull_requests(), id=pull_request_id)
-    pull_request.explain_diff_interval_minutes = payload.interval_minutes
-    pull_request.explain_diff_checked_at = None
-    pull_request.save(
-        update_fields=["explain_diff_interval_minutes", "explain_diff_checked_at"]
-    )
-    return pull_request
-
-
 @router.get("/{int:pull_request_id}/explanation", include_in_schema=False)
 def get_explanation(request, pull_request_id: int):
     """Serve the HTML explanation a session wrote for this PR's diff.
@@ -164,15 +140,15 @@ def request_commit_explanation(
 ):
     """Ask for the change from ``base_sha`` to ``head_sha`` to be explained.
 
-    201 with a new ``pending`` row the explain-diffs cron will pick up; 200 with the row
+    201 with a new ``pending`` row the next minute's tick will pick up; 200 with the row
     that already covers exactly this range, so pressing the button twice never pays for
     a second session. A range that failed is put back to ``pending`` by asking again,
     which is how a person retries. 400 when the range is not one that can be explained
     — see ``commit_ranges.validated_range`` — with a message that says why; 502 when
     GitHub cannot be asked.
 
-    Like the explain-diff interval this is a request about how the tracker reads a PR,
-    not a fact about the work, so no actor is asked for and no timeline entry is written.
+    This is a request about how the tracker reads a PR, not a fact about the work, so no
+    actor is asked for and no timeline entry is written.
     """
     pull_request = get_object_or_404(models.PullRequest, id=pull_request_id)
     try:

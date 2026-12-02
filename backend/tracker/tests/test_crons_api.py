@@ -1,318 +1,354 @@
-import re
+"""The cron's two triggers and the machinery under every run.
+
+``POST /crons/import`` is the header's button: read Linear and GitHub for new tickets and
+pull requests. ``POST /crons/tick`` is the clock a system cron line hits every minute; what
+it starts is covered with the schedules (``test_automation_schedules``) and with the work
+they do (``test_crons_triage``, ``test_crons_explain_diffs``). Both record a run and hand
+it to a detached worker, and both keep to one run of their kind at a time.
+"""
+
 import sys
 
 import httpx
 import pytest
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
+from freezegun import freeze_time
 
 from tracker import models
 from tracker.services import crons
-from tracker.tests import fakes
-from tracker.tests.conftest import run_cron
+from tracker.tests.conftest import run_import
+from tracker.tests.test_automation_schedules import (
+    FIRST_SLOT,
+    next_run_at,
+    raise_ticket_for,
+    switched_on,
+    tick,
+    ticked,
+)
+from tracker.tests.fakes import fixture_text
+from tracker.tests.test_crons_prs import import_pull_requests, number_for, serve_feed
 
 pytestmark = pytest.mark.django_db
 
 
-def test_post_crons_run_starts_a_run_and_launches_a_detached_worker(
+def test_post_crons_import_starts_a_run_and_launches_a_detached_worker(
     client, cron_settings, fake_processes
 ):
     """The web request records the run; a detached worker does the work (§4 C5.1).
 
-    ``runserver`` autoreloads, so a run done inside the Django process would be killed
-    half-finished the next time a file is saved. The endpoint therefore answers 202
-    with a run that is already ``running``, and the only thing it starts is one
+    ``runserver`` autoreloads, so an import done inside the Django process would be
+    killed half-finished the next time a file is saved. The endpoint therefore answers
+    202 with a run that is already ``running``, and the only thing it starts is one
     process at the ``popen`` boundary (S3): this project's ``manage.py run_cron <id>``
     under the interpreter now serving the request, in its own session so it outlives
-    the reload. ``GET /crons/summary`` is how the frontend sees that a run is in
-    flight.
+    the reload. ``GET /crons/summary`` is how the header sees an import in flight.
     """
-    response = client.post("/crons/run")
+    response = client.post("/crons/import")
 
     assert response.status_code == 202, response.content
     run = response.json()
     assert run["status"] == "running"
     assert run["trigger"] == "api"
+    assert run["kind"] == "import"
 
-    assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
-    worker = fake_processes.popen_calls[0]
+    [worker] = fake_processes.popen_calls
     manage_py = str(cron_settings.BASE_DIR / "manage.py")
     assert worker.argv == [sys.executable, manage_py, "run_cron", str(run["id"])]
     assert worker.kwargs.get("start_new_session") is True
 
-    assert client.get("/crons/summary").json()["running"] is True
+    summary = client.get("/crons/summary").json()
+    assert summary["running"] is True and summary["last_run"]["id"] == run["id"], summary
 
 
-def test_second_post_while_running_returns_the_same_run_with_200_and_launches_nothing(
+def test_a_second_import_while_one_runs_joins_it_with_200_and_launches_nothing(
     client, cron_settings, fake_processes
 ):
-    """One cron run at a time; a second POST joins it rather than failing (§4 C5.2).
+    """One import at a time; a second press joins it rather than failing (§4 C5.2).
 
-    Two triggers can fire at once — a system cron line and the frontend button — and a
-    second run would import the same tickets and spawn the same sessions twice. A
-    caller that arrives while one is in flight is not doing anything wrong, so it is
-    told 200 with the run already going (202 is reserved for "I started one"), and
-    nothing new appears at the ``popen`` boundary (S3).
+    Two presses — two tabs, an impatient double click — would otherwise import the same
+    tickets twice. A caller that arrives while one is in flight is told 200 with the run
+    already going (202 is reserved for "I started one"), and no second worker starts.
     """
-    first = client.post("/crons/run")
+    first = client.post("/crons/import")
     assert first.status_code == 202, first.content
 
-    second = client.post("/crons/run")
+    second = client.post("/crons/import")
 
     assert second.status_code == 200, second.content
     assert second.json()["id"] == first.json()["id"]
     assert second.json()["status"] == "running"
-
     assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
     assert len(client.get("/crons/runs").json()) == 1
 
 
-def test_run_whose_worker_process_is_gone_is_marked_failed_and_a_new_run_can_start(
+def test_an_import_whose_worker_is_gone_is_marked_failed_and_a_new_one_can_start(
     client, cron_settings, fake_processes
 ):
     """A worker can die without ever closing its run (§4 C5.3).
 
-    The machine reboots, the process is killed, the laptop lid closes mid-run: nothing
-    gets the chance to write ``finished`` or ``failed``, so the row stays ``running``
-    for ever and single flight (C5.2) then refuses every later trigger — crons are dead
-    until someone edits the database. So the next POST asks the one question that can be
-    answered from outside the worker, at the ``pid_alive`` boundary (S3): is the process
-    that was going to do this run still there? When it is not, that run is closed as
-    ``failed``, an operator-visible ``cron_error`` says which run was abandoned, and the
-    caller gets the fresh run it asked for — 202, a new id, its own worker.
+    The machine reboots, the lid closes mid-run: nothing gets the chance to write
+    ``finished``, the row stays ``running`` for ever, and single flight then refuses
+    every later press. So the next press asks the one question answerable from outside
+    the worker, at the ``pid_alive`` boundary: is its process still there? When it is
+    not, that run is closed as ``failed`` with a ``cron_error`` naming it, and the
+    caller gets the fresh run it asked for.
     """
-    abandoned = client.post("/crons/run")
-    assert abandoned.status_code == 202, abandoned.content
+    abandoned = client.post("/crons/import")
     assert abandoned.json()["pid"] == fake_processes.popen_calls[0].pid
-
     fake_processes.alive = lambda pid: False
 
-    started = client.post("/crons/run")
+    started = client.post("/crons/import")
 
     assert started.status_code == 202, started.content
-    assert started.json()["status"] == "running"
     assert started.json()["id"] != abandoned.json()["id"]
-
     runs = {run["id"]: run for run in client.get("/crons/runs").json()}
     assert runs[abandoned.json()["id"]]["status"] == "failed", runs
     assert runs[started.json()["id"]]["status"] == "running", runs
-
-    alerts = [
+    [alert] = [
         alert
         for alert in client.get("/alerts").json()
-        if alert["kind"] == "cron_error"
-        and alert["cron_run_id"] == abandoned.json()["id"]
+        if alert["cron_run_id"] == abandoned.json()["id"]
     ]
-    assert len(alerts) == 1, client.get("/alerts").json()
+    assert alert["kind"] == "cron_error", alert
 
 
-def test_run_cron_command_with_an_existing_id_executes_that_run(
+def test_a_scheduled_run_whose_worker_is_gone_is_reaped_by_the_next_tick(
+    client, cron_settings, fake_processes
+):
+    """The tick reaps a dead scheduled run before deciding whether to join one.
+
+    Otherwise a worker killed mid-run would make every later tick join a run nobody is
+    doing, and no schedule would fire again. The schedule it was working on was never
+    given its turn, so it is still due, and the tick starts a fresh run for it.
+    """
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    switched_on(client, ticket_id, "pr_triage")
+    with freeze_time(FIRST_SLOT):
+        abandoned = client.post("/crons/tick")
+    assert abandoned.status_code == 202, abandoned.content
+    fake_processes.alive = lambda pid: False
+
+    with freeze_time("2026-12-01 22:01:03"):
+        started = client.post("/crons/tick")
+
+    assert started.status_code == 202, started.content
+    assert started.json()["id"] != abandoned.json()["id"]
+    assert client.get(f"/crons/runs/{abandoned.json()['id']}").json()["status"] == "failed"
+    assert len(fake_processes.popen_calls) == 2
+
+
+def test_the_worker_does_the_import_the_endpoint_recorded_and_reports_what_it_brought_in(
     client, cron_settings, fake_processes, linear_transport
 ):
-    """The worker finishes the run the endpoint already recorded (§4 C5.4, §5).
+    """An import is two steps — tickets, then pull requests — and nothing else (§4 C5.4).
 
-    ``POST /crons/run`` and the worker are two halves of one pass: the request records
-    the row and answers 202 with its id (C5.1), and the detached ``manage.py run_cron
-    <id>`` is handed that id precisely so it does *that* run. A worker that started a
-    run of its own instead would leave the recorded row ``running`` for ever — single
-    flight (C5.2) would then refuse every later trigger until the stale reaper (C5.3)
-    killed it — and the frontend, which follows the id it was given, would watch a run
-    that nobody was doing. So afterwards there is still exactly one run, the one the
-    API handed out, and it is ``finished``.
+    The detached ``manage.py run_cron <id>`` is handed the id the endpoint answered with
+    so it does *that* run; a worker that started its own would leave the recorded row
+    ``running`` for ever. So afterwards there is exactly one run, the one handed out,
+    and it is ``finished``.
 
-    The command's other mode (``--new``) is what every other lane uses; here the id is
-    the whole point, so the run is given real work to report: the Linear pages import
-    tickets and the ``gh pr list`` capture imports pull requests, and ``claude`` is
-    answered harmlessly because briefs are C2's subject, not this one. ``summary`` is
-    the one line the header shows for the last run, so it has to say what the pass did
-    — how many tickets and how many pull requests it dealt with — and the counts are
-    read back from the API rather than written down here.
+    An import reads; it never pays for a session. Briefs are written only when a person
+    asks for one and triage only on a ticket's schedule, so no ``claude`` is started
+    here, however many tickets and comments arrive. ``summary`` is the one line the
+    header shows, so it says what the import brought in, in the order the steps run.
     """
-    linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
+    linear_transport.serve("linear/assigned_two.json")
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+    # Every PR has comments waiting on the user: work for a triage, which an import is not.
+    serve_feed(fake_processes, "", fixture_text("gh/review_comments.json"))
 
-    response = client.post("/crons/run")
+    response = client.post("/crons/import")
     assert response.status_code == 202, response.content
     run_id = response.json()["id"]
 
     call_command("run_cron", str(run_id))
 
-    runs = client.get("/crons/runs").json()
-    assert [run["id"] for run in runs] == [run_id], runs
-    run = runs[0]
+    [run] = client.get("/crons/runs").json()
+    assert run["id"] == run_id
     assert run["status"] == "finished", run
     assert run["trigger"] == "api", run
     assert run["finished_at"] is not None, run
-
-    tickets = len(client.get("/tickets").json())
-    pull_requests = len(client.get("/pull-requests").json())
-    assert tickets and pull_requests, (tickets, pull_requests)
-    assert re.search(rf"\b{tickets}\b[^.]*\btickets?\b", run["summary"], re.IGNORECASE), run
-    assert re.search(
-        rf"\b{pull_requests}\b[^.]*\b(pull requests?|PRs?)\b", run["summary"], re.IGNORECASE
-    ), run
+    assert run["summary"] == "2 tickets, 3 pull requests", run
+    assert len(client.get("/tickets").json()) == 2
+    assert len(client.get("/pull-requests").json()) == 3
+    assert fake_processes.calls_to("claude") == [], fake_processes.argvs_to("claude")
+    assert [a for a in client.get("/alerts").json() if a["kind"] == "cron_error"] == []
 
 
-def unreachable_linear(cron_settings, linear_transport) -> None:
-    """The Linear host cannot be reached at all: every request raises."""
-    linear_transport.fail(httpx.ConnectError("connection refused"))
-
-
-def missing_repo_checkout(cron_settings, linear_transport) -> None:
-    """Linear works, so tickets arrive, but the configured checkout is not there."""
-    linear_transport.serve("linear/assigned_page1.json")
-    cron_settings.REPO_DIRS = {"mosaic-avantos/avantos": "/nonexistent/checkout"}
-
-
-@pytest.mark.parametrize(
-    ("break_a_step", "expected_in_message"),
-    [
-        pytest.param(unreachable_linear, "connection refused", id="linear_unreachable"),
-        pytest.param(missing_repo_checkout, "REPO_DIRS", id="repo_dir_missing"),
-    ],
-)
-def test_unexpected_problem_in_a_step_is_isolated_to_that_step_and_alerted(
-    client, cron_settings, fake_processes, linear_transport, break_a_step, expected_in_message
+def test_an_unreachable_linear_costs_the_import_only_its_ticket_step(
+    client, cron_settings, fake_processes, linear_transport
 ):
-    """One bad step must not cost the whole pass (§2, §4 C5.5).
+    """One bad step must not cost the whole run (§2, §4 C5.5).
 
-    A cron pass is several independent steps, and the things that break them are not
-    the tidy failures the code was written around: the network is down, or a path in
-    the environment points at nothing. Neither is a reason to lose the steps that
-    would have worked, and neither may escape as a traceback into a detached worker
-    where nobody reads it — so in both cases the run still reaches ``finished`` and
-    the reason lands on the alerts page, which is the only place a human looks.
-
-    The two cases are the two shapes that failure takes. An unreachable Linear is a
-    surprise from outside our code, and the alert has to carry what actually went
-    wrong rather than a generic "step failed", or the operator cannot tell a dead
-    network from a bad API key. A ``REPO_DIRS`` entry naming a directory that does
-    not exist is unusable configuration (§2): the alert names the variable to fix,
-    and the cron never quietly guesses another directory to run a session in.
+    The network is down for Linear, which is a surprise from outside our code: it may
+    not escape as a traceback into a worker nobody reads. The run still finishes, the
+    pull requests still come in, and the alert carries what actually went wrong, so the
+    operator can tell a dead network from a bad key.
     """
-    break_a_step(cron_settings, linear_transport)
-    fake_processes.on("claude", stdout=fakes.claude_result(result="no brief"))
+    linear_transport.fail(httpx.ConnectError("connection refused"))
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
-    run = run_cron(client)
+    run = run_import(client)
 
     assert run["status"] == "finished", run
-
-    alerts = client.get("/alerts").json()
-    matching = [
-        alert
-        for alert in alerts
-        if alert["kind"] == "cron_error" and expected_in_message in alert["message"]
-    ]
-    assert len(matching) == 1, alerts
+    assert run["summary"] == "3 pull requests", run
+    [alert] = [a for a in client.get("/alerts").json() if a["kind"] == "cron_error"]
+    assert alert["message"].startswith("Failed import tickets from Linear:"), alert
+    assert "connection refused" in alert["message"], alert
 
 
-def import_and_mark_a_pull_request(client, cron_settings, fake_processes) -> dict:
-    """Import the captured PRs with a GitHub-only pass, and mark one to be explained.
+def test_an_import_never_needs_a_checkout(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A ``REPO_DIRS`` entry pointing nowhere stops sessions, not reading Linear and GitHub.
 
-    Linear is left unconfigured so the pass has nothing to brief, and the comment feeds
-    are silent so nothing is triaged; the pass itself runs in-process and is finished
-    by the time this returns, so it is not what any later single-flight check sees.
+    The checkout is only where a session runs, and an import starts none, so it neither
+    stands down for a missing checkout nor raises an alert about one.
     """
-    cron_settings.LINEAR_API_KEY = ""
+    linear_transport.serve("linear/assigned_two.json")
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
-    run_cron(client)
-    pull_request = client.get("/pull-requests").json()[0]
-    marked = client.put(
-        f"/pull-requests/{pull_request['id']}/explain-diff", json={"interval_minutes": 10}
-    )
-    assert marked.status_code == 200, marked.content
-    return marked.json()
+    cron_settings.REPO_DIRS = {"mosaic-avantos/avantos": "/nonexistent/checkout"}
+
+    run = run_import(client)
+
+    assert run["summary"] == "2 tickets, 3 pull requests", run
+    assert [a for a in client.get("/alerts").json() if a["kind"] == "cron_error"] == []
 
 
-def test_explain_diffs_trigger_answers_204_and_records_nothing_when_no_pr_is_due(
+def test_an_import_and_a_tick_can_be_in_flight_together_but_not_two_of_either(
     client, cron_settings, fake_processes
 ):
-    """A minute cron that found nothing to do leaves no trace (explain-diffs).
+    """Single flight is per kind, and the header only ever reports imports.
 
-    ``POST /crons/explain-diffs/run`` is meant to be hit every minute, so a row per
-    minute that says "nothing was due" would bury the runs that did something. With no
-    PR marked, nothing is due: the answer is 204 with no body, no run is recorded, and
-    no worker is started.
+    An import in flight is no reason for the minute's tick to wait, nor the other way
+    round: both answer 202 and start their own worker, and a second trigger of either
+    joins its own run. A scheduled run starts whenever a ticket falls due, so a header
+    that reported those would read "running" for much of the day and hide the import a
+    person pressed the button to start: the summary stays about imports.
+
+    The endpoints check before they insert; the database is the last word, and refuses
+    a second running row of the same kind while accepting one of the other.
     """
-    cron_settings.LINEAR_API_KEY = ""
-    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
-    run_cron(client)
-    runs_before = client.get("/crons/runs").json()
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    switched_on(client, ticket_id, "pr_triage")
 
-    response = client.post("/crons/explain-diffs/run")
+    with freeze_time(FIRST_SLOT):
+        scheduled = client.post("/crons/tick")
+        assert scheduled.status_code == 202, scheduled.content
+        assert client.get("/crons/summary").json() == {"running": False, "last_run": None}
 
-    assert response.status_code == 204, response.content
-    assert response.content == b""
-    assert client.get("/crons/runs").json() == runs_before
-    assert fake_processes.popen_calls == []
+        imported = client.post("/crons/import")
+        assert imported.status_code == 202, imported.content
+        summary = client.get("/crons/summary").json()
+        assert summary["running"] is True and summary["last_run"]["id"] == imported.json()["id"]
 
-
-def test_explain_diffs_trigger_starts_one_worker_when_a_pr_is_due_and_joins_it_after(
-    client, cron_settings, fake_processes
-):
-    """A due PR is a run, and the run behaves like a pass's: 202, then 200 to join it.
-
-    The worker is the same ``manage.py run_cron <id>`` a pass is given — the run row
-    already says which kind it is, so the worker needs nothing more than the id.
-    """
-    import_and_mark_a_pull_request(client, cron_settings, fake_processes)
-
-    started = client.post("/crons/explain-diffs/run")
-
-    assert started.status_code == 202, started.content
-    run = started.json()
-    assert run["kind"] == "explain_diffs", run
-    assert run["status"] == "running", run
-    assert run["trigger"] == "api", run
-    assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
-    worker = fake_processes.popen_calls[0]
-    manage_py = str(cron_settings.BASE_DIR / "manage.py")
-    assert worker.argv == [sys.executable, manage_py, "run_cron", str(run["id"])]
-
-    joined = client.post("/crons/explain-diffs/run")
-
-    assert joined.status_code == 200, joined.content
-    assert joined.json()["id"] == run["id"]
-    assert len(fake_processes.popen_calls) == 1, fake_processes.popen_calls
-
-
-def test_a_pass_and_an_explain_diffs_run_can_be_in_flight_together_but_not_two_of_either(
-    client, cron_settings, fake_processes
-):
-    """Single flight is per kind.
-
-    The two kinds are different jobs on different clocks, so a pass in flight is no
-    reason for the minute's explain-diffs check to wait, nor the other way round: both
-    triggers answer 202 and start their own worker. A second trigger of either kind
-    joins its own run with 200. The header's summary stays about passes, so a minute
-    cron in flight never makes the header claim a pass is running.
-
-    The endpoints check before they insert; the database is the last word, and it
-    refuses a second running row of the same kind while accepting one of the other.
-    """
-    import_and_mark_a_pull_request(client, cron_settings, fake_processes)
-
-    explain = client.post("/crons/explain-diffs/run")
-    assert explain.status_code == 202, explain.content
-    summary = client.get("/crons/summary").json()
-    assert summary["running"] is False, summary
-    assert summary["last_run"]["kind"] == "pass", summary
-
-    sweep = client.post("/crons/run")
-    assert sweep.status_code == 202, sweep.content
-    assert sweep.json()["kind"] == "pass"
-    assert len(fake_processes.popen_calls) == 2, fake_processes.popen_calls
-    summary = client.get("/crons/summary").json()
-    assert summary["running"] is True and summary["last_run"]["id"] == sweep.json()["id"]
-
-    assert client.post("/crons/run").json()["id"] == sweep.json()["id"]
-    assert client.post("/crons/explain-diffs/run").json()["id"] == explain.json()["id"]
+        assert client.post("/crons/import").json()["id"] == imported.json()["id"]
+        assert client.post("/crons/tick").json()["id"] == scheduled.json()["id"]
     assert len(fake_processes.popen_calls) == 2, fake_processes.popen_calls
 
     running = [run for run in client.get("/crons/runs").json() if run["status"] == "running"]
-    assert sorted(run["kind"] for run in running) == ["explain_diffs", "pass"], running
-
-    for kind in (models.CronRunKind.PASS, models.CronRunKind.EXPLAIN_DIFFS):
+    assert sorted(run["kind"] for run in running) == ["import", "scheduled"], running
+    for kind in (models.CronRunKind.IMPORT, models.CronRunKind.SCHEDULED):
         with pytest.raises(IntegrityError), transaction.atomic():
             crons.start_run(models.CronRunTrigger.COMMAND, kind=kind)
+
+
+def test_the_header_summary_reports_the_last_import_not_the_last_scheduled_run(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A finished import stays the header's "last run" however many ticks come after it."""
+    linear_transport.serve("linear/assigned_two.json")
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+    imported = run_import(client)
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    switched_on(client, ticket_id, "pr_triage")
+
+    ticked(client, FIRST_SLOT)
+
+    summary = client.get("/crons/summary").json()
+    assert summary["running"] is False
+    assert summary["last_run"]["id"] == imported["id"], summary
+    assert summary["last_run"]["summary"] == "2 tickets, 3 pull requests", summary
+
+
+STEPS = {"pr_triage": "triage pull request comments", "explain_diff": "explain pull request diffs"}
+NEXT_SLOT = {"pr_triage": "2026-12-01T22:10:00+00:00", "explain_diff": "2026-12-01T23:00:00+00:00"}
+
+
+@pytest.mark.parametrize("automation", ["pr_triage", "explain_diff"])
+def test_a_scheduled_step_that_raises_is_alerted_once_and_waits_for_its_next_slot(
+    client, cron_settings, fake_processes, automation
+):
+    """A step that blows up gives its due schedules their turn, as one that stood down does.
+
+    ``gh pr view`` answers with an object that describes no pull request, which no step
+    was written to expect, so the step raises. The run still finishes, with one alert
+    quoting the error. Left due, the schedule would walk into the same failure at the
+    next minute's tick and write the same alert every minute until somebody noticed; it
+    waits for its next slot instead, so the tick at 5:01 has nothing due.
+    """
+    number = number_for("CON-2386")
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    import_pull_requests(client, cron_settings, fake_processes)
+    switched_on(client, ticket_id, automation)
+    fake_processes.on("gh", "pr", "view", str(number), stdout="{}")
+
+    run = ticked(client, FIRST_SLOT)
+
+    assert run["status"] == "finished", run
+    [alert] = [a for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
+    assert alert["kind"] == "cron_error", alert
+    assert alert["message"].startswith(f"Failed {STEPS[automation]}:"), alert
+    assert fake_processes.calls_to("claude") == []
+    assert next_run_at(ticket_id, automation) == NEXT_SLOT[automation]
+    assert tick(client, "2026-12-01 22:01:03").status_code == 204
+
+
+def test_an_on_demand_run_that_raises_leaves_the_tickets_due_schedule_due(
+    client, cron_settings, fake_processes
+):
+    """Only a scheduled run settles schedules; a button pressed in the same minute does not.
+
+    The ticket's triage is due at 5:00 PM and a person presses the triage button at
+    5:00 too. Their run raises. That run was not the clock's turn, so the schedule is
+    still due and the next tick starts a run for it.
+    """
+    number = number_for("CON-2386")
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    import_pull_requests(client, cron_settings, fake_processes)
+    switched_on(client, ticket_id, "pr_triage")
+    fake_processes.on("gh", "pr", "view", str(number), stdout="{}")
+
+    with freeze_time(FIRST_SLOT):
+        pressed = client.post(f"/tickets/{ticket_id}/automations/pr_triage/run")
+        assert pressed.status_code == 202, pressed.content
+        run_id = pressed.json()["automation_runs"]["pr_triage"]["id"]
+        call_command("run_cron", str(run_id))
+
+    ended = client.get(f"/tickets/{ticket_id}").json()["automation_runs"]["pr_triage"]
+    assert ended["id"] == run_id and ended["status"] == "finished", ended
+    [problem] = ended["problems"]
+    assert problem.startswith("Failed triage pull request comments:"), problem
+    assert next_run_at(ticket_id, "pr_triage") == "2026-12-01T22:00:00+00:00"
+    assert tick(client, "2026-12-01 22:00:30").status_code == 202
+
+
+def test_an_import_that_raises_leaves_every_schedule_as_it_was(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """An import's failure is the import's: the clock is still owed its due schedules."""
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    switched_on(client, ticket_id, "pr_triage", "explain_diff")
+    linear_transport.fail(httpx.ConnectError("connection refused"))
+
+    with freeze_time(FIRST_SLOT):
+        run = run_import(client)
+
+    assert any(
+        a["message"].startswith("Failed import tickets from Linear:")
+        for a in client.get("/alerts").json()
+        if a["cron_run_id"] == run["id"]
+    )
+    assert next_run_at(ticket_id, "pr_triage") == "2026-12-01T22:00:00+00:00"
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T22:00:00+00:00"

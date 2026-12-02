@@ -214,6 +214,10 @@ class ClaudeRequest:
     allowed_tools: tuple[str, ...] = ()
     disallowed_tools: tuple[str, ...] = ()
     append_system_prompt: str = ""
+    # Variables set for this run on top of the ambient environment, as ``(name, value)``
+    # pairs: for a run that has to steer the tools it calls, such as ``git`` opening no
+    # editor in a session nobody can type into.
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -312,7 +316,7 @@ class ClaudeRunner:
             completed = processes.run(
                 self.build_command(request),
                 cwd=request.cwd,
-                env=_child_environment(),
+                env={**_child_environment(), **dict(request.env)},
                 capture_output=True,
                 text=True,
                 timeout=request.timeout,

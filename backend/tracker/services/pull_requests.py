@@ -47,8 +47,8 @@ def link_to_tickets(pull_requests) -> list[models.PullRequest]:
 
     The link is a change to the ticket made by nobody at the keyboard, so it is recorded
     under the reserved ``cron`` actor. Only a PR that is not already linked is touched:
-    the cron sees the same open PRs every fifteen minutes, and a pass over unchanged
-    work must leave no trace.
+    every import reads the same open PRs again, and an import over unchanged work
+    must leave no trace.
     """
     known = tickets_by_identifier()
     linked = []
@@ -73,8 +73,8 @@ def link(pull_request: models.PullRequest, ticket: models.Ticket, actor_session_
     whether the matcher made the link or a person did (C3.7); only the actor differs.
 
     Asking for the link a PR already has changes nothing, so nothing is written: the
-    cron re-reads the same open PRs every fifteen minutes, and a person clicking twice
-    must not double the history either.
+    import re-reads the same open PRs every time, and a person clicking twice must not
+    double the history either.
     """
     if pull_request.ticket_id == ticket.id:
         return False
@@ -97,8 +97,8 @@ def flag_unlinked(pull_request: models.PullRequest) -> models.Alert | None:
     A PR nobody can place is something a person has to sort out — a ticket nobody
     raised, a typo'd branch — and it stays that way until they do. So the alert means
     "this PR is still unlinked", not "the cron noticed again": while an unhidden one
-    is already standing for this PR, the pass adds nothing, and fifteen minutes of
-    cron does not bury the alerts page. Once a human hides it and the PR is still
+    is already standing for this PR, the import adds nothing, and importing again does
+    not bury the alerts page. Once a human hides it and the PR is still
     unlinked, the flag goes back up.
     """
     standing = models.Alert.objects.filter(
@@ -115,10 +115,28 @@ def flag_unlinked(pull_request: models.PullRequest) -> models.Alert | None:
     )
 
 
+def refresh(client, pull_request: models.PullRequest) -> models.PullRequest:
+    """Ask GitHub about one PR by name and write what it says onto the row.
+
+    The row is a cache of GitHub (see ``PullRequest``), and between imports it is only
+    as fresh as the last time something asked. The scheduled automations therefore ask
+    before they act: the head that decides whether a diff has changed, the state that
+    decides whether the PR is still worth looking at, and the push time the ticket page
+    shows. ``GitHubError`` is left to the caller, who knows what to do about one PR
+    ``gh`` cannot describe.
+    """
+    current = client.pr(pull_request.repo, pull_request.number)
+    pull_request.head_sha = current.head_sha
+    pull_request.state = current.state
+    pull_request.last_pushed_at = current.last_pushed_at
+    pull_request.save(update_fields=["head_sha", "state", "last_pushed_at", "updated_at"])
+    return pull_request
+
+
 def store_comments(client, pull_request: models.PullRequest) -> list[models.PRComment]:
     """Read every feed on a PR and keep what is new, in one insert.
 
-    The cron looks at the same pull requests every fifteen minutes and GitHub answers
+    The same pull requests are read every time a schedule fires and GitHub answers
     with the whole conversation every time, so the insert ignores conflicts: a comment
     this app already holds is recognised by ``(pull_request, kind, github_id)`` and
     writes nothing, rather than doubling the thread and making every old comment look

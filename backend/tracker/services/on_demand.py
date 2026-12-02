@@ -1,18 +1,18 @@
 """Automations on demand: one of the cron's jobs, run on one ticket because a person asked.
 
-The cron decides for itself when a ticket is briefed, a pull request triaged or a diff
-explained, and a person waiting on one of those has until now had to wait for the
-clock, or for the conditions the clock looks for. The ticket page therefore has a
-button per automation. Pressing one records an ``on_demand`` ``CronRun`` naming the
-ticket and the automation, and hands it to the same detached worker every run uses
-(``crons.spawn_worker``), because a session takes minutes and a request cannot wait.
+A triage or an explanation runs when its ticket's schedule says so, if the schedule is
+on at all, and a brief has no schedule. A person waiting on one of those should not
+have to wait for a clock. The ticket page therefore has a button per automation.
+Pressing one records an ``on_demand`` ``CronRun`` naming the ticket and the automation,
+and hands it to the same detached worker every run uses (``crons.spawn_worker``),
+because a session takes minutes and a request cannot wait.
 
 What the run does lives with each automation (``briefs.brief_on_demand`` and its two
 siblings); this module is the asking: whether it can be done at all, starting it once,
 and reading back how the last one went.
 
-A ticket's switches are not consulted. They say what the cron may do unasked
-(``models.Automation``), and a button a person pressed is asked.
+A ticket's schedules are not consulted. They say what the clock may do unasked
+(``services.automations``), and a button a person pressed is asked.
 
 The same goes for the two jobs no clock ever does (``models.TicketCheck``): checking a
 ticket's requirements and asking its questions. They are started, joined and read back

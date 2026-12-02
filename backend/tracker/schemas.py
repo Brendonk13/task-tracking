@@ -13,6 +13,7 @@ from tracker.models import (
     CronRunKind,
     CronRunStatus,
     CronRunTrigger,
+    GlobalAutomationKind,
     Priority,
     RequirementKind,
     RequirementVerdict,
@@ -206,44 +207,91 @@ class TimelineEntry(Schema):
         return pre_resolved or actors.actor_view(obj.actor_session_id)
 
 
-class TicketAutomations(Schema):
-    """Which of the cron's automations are on for a ticket: one field per ``Automation``.
+class TicketAutomationSchedule(Schema):
+    """When one automation runs on a ticket by itself.
 
-    All ``true`` until a person switches one off. Off means the cron passes this ticket
-    over for that job; nothing is dropped, so switching it back on picks the work up.
+    ``cron`` is five fields (minute hour day-of-month month day-of-week) read in
+    ``CRON_TIME_ZONE``. It is always there, on or off: a schedule nobody has touched
+    carries the default it would start with. ``next_runs`` is the next three times it
+    will fire, soonest first, and is empty while ``enabled`` is false.
     """
 
-    # Writing a brief for the ticket while it sits in Linear's Todo.
-    ticket_brief: bool
-    # Triaging the review comments on the ticket's pull requests.
-    pr_triage: bool
-    # Re-explaining the diff of the ticket's pull requests on their interval.
-    explain_diff: bool
+    enabled: bool
+    cron: str
+    next_runs: list[datetime]
+
+
+class TicketAutomations(Schema):
+    """The schedule of each automation a ticket can have on a clock.
+
+    Every one is off until a person turns it on. A brief is not here: it has no
+    schedule, and is written only when somebody asks for it.
+    """
+
+    # Triaging new review comments on the ticket's pull requests.
+    pr_triage: TicketAutomationSchedule
+    # Explaining the diff of the ticket's pull requests again when a branch has moved.
+    explain_diff: TicketAutomationSchedule
+
+
+def _reject_nulls(model: Schema) -> None:
+    """Refuse a key sent as ``null``: left out means "leave it", and null means nothing.
+
+    As in ``TicketPatch``, keys sent explicitly are read from ``model_fields_set``.
+    """
+    nulled = [k for k in model.model_fields_set if getattr(model, k) is None]
+    if nulled:
+        raise ValueError(f"{', '.join(sorted(nulled))}: null is not allowed")
+
+
+class TicketAutomationScheduleIn(Schema):
+    """What to change about one schedule; a key left out is left as it is.
+
+    ``cron`` is checked here, so an expression that could never fire is refused with
+    the reason while the person who typed it is still looking at the field.
+    """
+
+    enabled: bool | None = None
+    cron: str | None = None
+
+    @field_validator("cron")
+    @classmethod
+    def cron_can_be_scheduled(cls, value: str | None) -> str | None:
+        return value if value is None else automations.validated_cron(value)
+
+    @model_validator(mode="after")
+    def reject_null(self):
+        _reject_nulls(self)
+        return self
+
+
+class TicketAutomationsIn(Schema):
+    """The schedules to change, per automation; one left out is left as it is."""
+
+    pr_triage: TicketAutomationScheduleIn | None = None
+    explain_diff: TicketAutomationScheduleIn | None = None
+    actor_session_id: str
+
+    @model_validator(mode="after")
+    def reject_null(self):
+        _reject_nulls(self)
+        return self
 
 
 class TicketAutomationSwitches(Schema):
-    """Switches named per key; one left out is not spoken for.
+    """Which schedules a ticket is born with switched on, at their default expression.
 
-    A switch is on or off, so ``null`` is refused rather than read as either.
+    A switch is on or off, so ``null`` is refused rather than read as either; one left
+    out is off, like every schedule nobody has touched.
     """
 
-    ticket_brief: bool | None = None
     pr_triage: bool | None = None
     explain_diff: bool | None = None
 
     @model_validator(mode="after")
     def reject_null(self):
-        # As in ``TicketPatch``: keys sent explicitly are read from model_fields_set.
-        nulled = [k for k in self.model_fields_set if getattr(self, k) is None]
-        if nulled:
-            raise ValueError(f"{', '.join(sorted(nulled))}: null is not allowed")
+        _reject_nulls(self)
         return self
-
-
-class TicketAutomationsIn(TicketAutomationSwitches):
-    """The switches to move, per key; one left out is left as it is."""
-
-    actor_session_id: str
 
 
 class TicketRef(Schema):
@@ -265,7 +313,8 @@ class TicketListItem(Schema):
     # blank for a ticket raised here. Read-only: Linear is where the column is moved.
     linear_state_name: str
     linear_state_type: str
-    # What the cron may do to this ticket on its own; all on unless switched off.
+    # When each scheduled automation runs on this ticket by itself; all off until a
+    # person turns one on.
     automations: TicketAutomations
     project: str | None
     labels: list[str]
@@ -278,7 +327,7 @@ class TicketListItem(Schema):
         return obj.status.name if obj.status else None
 
     @staticmethod
-    def resolve_automations(obj) -> dict[str, bool]:
+    def resolve_automations(obj) -> dict[str, dict]:
         return automations.state(obj)
 
     @staticmethod
@@ -652,10 +701,10 @@ class CronRun(Schema):
     id: int
     status: CronRunStatus
     trigger: CronRunTrigger
-    # ``pass`` for the fifteen-minute sweep, ``explain_diffs`` for the minute check of
-    # marked PRs; single flight holds per kind. ``on_demand`` is one automation or
-    # ticket check a person ran on one ticket, named by the two fields below; they are
-    # null otherwise.
+    # ``scheduled`` for a minute's worth of due schedules, ``import`` for a read of
+    # Linear and GitHub a person asked for; single flight holds per kind. ``on_demand``
+    # is one automation or ticket check a person ran on one ticket, named by the two
+    # fields below; they are null otherwise.
     kind: CronRunKind
     ticket_id: int | None
     automation: Automation | TicketCheck | None
@@ -667,8 +716,35 @@ class CronRun(Schema):
     finished_at: datetime | None
 
 
+class GlobalAutomation(Schema):
+    """One automation that is about all of one person's work, and its one schedule.
+
+    ``cron`` is five fields read in ``CRON_TIME_ZONE``, always present; one nobody has
+    set carries its default. ``next_runs`` is the next three slots, soonest first, and
+    empty while ``enabled`` is false. ``last_run`` is the newest run of this automation
+    (whether the clock or a person started it) and ``running`` whether one is in flight.
+    """
+
+    automation: GlobalAutomationKind
+    label: str
+    description: str
+    enabled: bool
+    cron: str
+    next_runs: list[datetime]
+    last_run: CronRun | None
+    running: bool
+
+
+class GlobalAutomationIn(TicketAutomationScheduleIn):
+    """What to change about a global automation's schedule; a key left out is kept.
+
+    ``null`` is refused, and a ``cron`` that could never fire answers 422 with the
+    reason, exactly as on a ticket's schedule.
+    """
+
+
 class CronsSummary(Schema):
-    """What the header needs to show a run in flight and what the last one did."""
+    """What the header needs to show an import in flight and what the last one did."""
 
     running: bool
     last_run: CronRun | None
@@ -743,7 +819,7 @@ class PullRequestItem(Schema):
     head_sha: str
     state: str
     author: str
-    # The ticket this PR is work on; null until the cron or a human links them.
+    # The ticket this PR is work on; null until an import or a human links them.
     ticket_id: int | None
     # How much has been said on the PR across GitHub's three comment feeds; annotated
     # by the router so a listing stays one query.
@@ -755,8 +831,6 @@ class PullRequestItem(Schema):
     # When the branch was last pushed, approximated by the newest committer date on it
     # because GitHub no longer reports a push time. Null until an import has read it.
     last_pushed_at: datetime | None = None
-    # How often, in minutes, the explain-diffs cron looks at this PR; null means off.
-    explain_diff_interval_minutes: int | None = None
     # The latest explanation of this PR's diff; null until one has been written.
     explanation: DiffExplanationRef | None = None
 
@@ -765,17 +839,6 @@ class PullRequestItem(Schema):
         # Reverse one-to-one: Django raises (an AttributeError subclass) when the PR has
         # no explanation, which is the common case, so it is read as "none".
         return getattr(obj, "explanation", None)
-
-
-class ExplainDiffIn(Schema):
-    """How often a person wants a PR's diff explained, or ``null`` to stop.
-
-    A whole number of minutes, at least one: the cron that acts on it runs once a
-    minute, so anything finer could never be honoured, and zero would mean "always"
-    rather than "off" — which is what ``null`` is for.
-    """
-
-    interval_minutes: Annotated[int, Field(ge=1)] | None
 
 
 SHA_PATTERN = r"^[0-9a-fA-F]{7,64}$"
@@ -856,12 +919,13 @@ class PullRequestPatch(Schema):
 
 
 class TicketImportIn(Schema):
-    """The Linear URLs to import and, optionally, the switches a new ticket is born with.
+    """The Linear URLs to import and, optionally, the schedules a new ticket starts with.
 
-    ``automations`` is how a ticket is kept out of a cron job from its first moment:
-    set afterwards, a switch races the next pass, which may already have started the
-    brief. A key left out stays on, as for any new ticket. Naming a switch is a ticket
-    write like the PATCH that moves one later, so it names its actor.
+    ``automations`` switches a new ticket's schedules on as it is created, each at its
+    default expression, so a person importing a ticket they are about to work on does
+    not have to open it to start its triage. A key left out stays off, as for any new
+    ticket. Naming a switch is a ticket write like the PATCH that sets a schedule
+    later, so it names its actor.
 
     ``working_directory`` is the checkout a new ticket's sessions run in: an absolute
     path (``~`` is expanded) to a directory on this machine. Left out or blank, the

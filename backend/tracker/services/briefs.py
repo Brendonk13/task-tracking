@@ -1,9 +1,10 @@
-"""Ticket briefs: a headless ``/ticket-brief`` session per imported ticket.
+"""Ticket briefs: a headless ``/ticket-brief`` session for a ticket a person asked about.
 
-A ticket that arrives from Linear is a wall of text nobody has read yet. The cron hands
-each new one to a Claude Code session so that, by the time a human opens it, the
-background work is already done. The session runs in the repository the brief is
-written about, because the skill reads that code.
+A ticket that arrives from Linear is a wall of text nobody has read yet. A brief hands
+it to a Claude Code session so the background work is done before a human starts on
+it. No clock writes one: a brief is paid work about one ticket, so it is written when
+a person presses the ticket's button (an ``on_demand`` run), and only then. The session
+runs in the repository the brief is written about, because the skill reads that code.
 """
 
 from pathlib import Path
@@ -11,7 +12,6 @@ from pathlib import Path
 from django.conf import settings
 
 from tracker import models
-from tracker.integrations import linear
 from tracker.integrations.claude_runner import (
     LINEAR_READ_TOOLS,
     LINEAR_WRITE_TOOLS,
@@ -21,7 +21,7 @@ from tracker.integrations.claude_runner import (
     ClaudeResult,
     ClaudeRunner,
 )
-from tracker.services import automations, sessions
+from tracker.services import sessions
 
 BRIEF_MODEL = "opus"
 BRIEF_EFFORT = "high"
@@ -126,37 +126,6 @@ def repo_directory() -> str:
     return next(iter(settings.REPO_DIRS.values()))
 
 
-def tickets_needing_brief():
-    """Tickets in Linear's Todo that have no brief and were never handed to a session.
-
-    Only Todo is briefed. The cron imports every open issue, but a brief is paid work
-    written for the person about to pick the ticket up: one in the backlog is not ready
-    to be picked up, and one already started has somebody on it who has read it. A
-    backlog ticket moved to Todo is offered on the pass that notices the move, because
-    the import refreshes the stored state.
-
-    The cron passes over the same open issues every fifteen minutes, so "needs a brief"
-    has to mean "was never handed to a session" as well as "has no brief yet" —
-    otherwise a still-running or failed session would be started again on the next
-    pass, and a ticket briefed some other way (adopted from disk, say) would be briefed
-    a second time.
-
-    A ticket whose briefs a person switched off is not offered at all, neither to a
-    session nor to adoption from disk. It still has no brief, so switching them back on
-    puts it straight back in this set.
-    """
-    return (
-        models.Ticket.objects.filter(
-            automations.tickets_on(models.Automation.TICKET_BRIEF),
-            linear_identifier__isnull=False,
-            linear_state_type=linear.TODO_STATE_TYPE,
-            brief__isnull=True,
-        )
-        .exclude(sessions__purpose=models.SessionPurpose.TICKET_BRIEF)
-        .order_by("id")
-    )
-
-
 def newest_brief_on_disk(
     ticket: models.Ticket, *, since: float | None = None
 ) -> tuple[str, str] | None:
@@ -198,24 +167,6 @@ def brief_files_on_disk(
     brief left by an earlier run about the same ticket is never claimed as this run's.
     """
     return newest_brief_on_disk(ticket, since=session.created_at.timestamp())
-
-
-def adopt_brief_on_disk(ticket: models.Ticket) -> models.TicketBrief | None:
-    """Take a brief already in ``BRIEFS_DIR`` as the ticket's, instead of paying for one.
-
-    ``/ticket-brief`` is also run by hand, and the tracker's own database can be reset
-    while the briefs directory survives, so a ticket can arrive whose brief is already
-    written. Starting a session to write it again would spend budget on work that is
-    done, so the newest pair on disk is recorded as the ticket's brief, whatever its
-    age. No session produced it as far as the tracker knows, so none is linked.
-    """
-    found = newest_brief_on_disk(ticket)
-    if found is None:
-        return None
-    md_path, html_path = found
-    return models.TicketBrief.objects.create(
-        ticket=ticket, md_path=md_path, html_path=html_path, session=None
-    )
 
 
 def store_brief(
@@ -326,37 +277,15 @@ def brief_ticket(
     return session
 
 
-def write_briefs(run: models.CronRun) -> list[models.Session]:
-    """Start one brief session per ticket that needs one, and record what it produced.
-
-    A ticket whose brief is already on disk is adopted rather than briefed, and that
-    is checked before the budget: adopting costs nothing, so a run with no sessions
-    left still picks up every brief that is lying there.
-
-    Only as many sessions are started as the run's remaining budget allows; the tickets
-    that do not fit simply wait, because ``tickets_needing_brief`` will still offer them
-    on the next pass. The work is deferred, never dropped.
-    """
-    runner = ClaudeRunner(settings.CLAUDE_BIN)
-    started = []
-    for ticket in tickets_needing_brief():
-        if adopt_brief_on_disk(ticket) is not None:
-            continue
-        if sessions.remaining_session_budget(run) <= 0:
-            continue
-        started.append(brief_ticket(run, runner, ticket))
-    return started
-
-
 def brief_on_demand(run: models.CronRun) -> list[models.Session]:
     """Write a fresh brief for the one ticket a person asked about.
 
-    None of what makes the cron pass a ticket over applies, because asking was the
-    request: the ticket's brief switch, the Linear column it sits in, and whether it
-    was briefed before. A brief it already has is replaced, and one lying on disk is
-    not adopted in its place — a person who wanted the old one would not have asked.
-    Only a ticket Linear never knew cannot be briefed, since the skill is handed the
-    issue's identifier; the endpoint refuses that before a run is recorded.
+    Nothing about the ticket is weighed first, because asking was the request: not the
+    Linear column it sits in, nor whether it was briefed before. A brief it already has
+    is replaced, and one lying on disk from an earlier run is not taken in its place —
+    a person who wanted the old one would not have asked. Only a ticket Linear never
+    knew cannot be briefed, since the skill is handed the issue's identifier; the
+    endpoint refuses that before a run is recorded.
     """
     ticket = run.ticket
     if ticket is None or not ticket.linear_identifier:

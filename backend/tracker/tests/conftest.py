@@ -122,9 +122,21 @@ def cron_settings(settings, tmp_path):
     return settings
 
 
-def run_cron(client: TestClient, *, trigger: str = "command") -> dict:
-    """Run one whole cron run in-process (S2) and return its ``CronRun`` JSON."""
-    call_command("run_cron", "--trigger", trigger)
-    runs = client.get("/crons/runs").json()
+def run_cron(client: TestClient, *, kind: str, trigger: str = "command") -> dict:
+    """Run one whole cron run of ``kind`` in-process (S2) and return its ``CronRun`` JSON."""
+    call_command("run_cron", "--trigger", trigger, "--kind", kind)
+    runs = [run for run in client.get("/crons/runs").json() if run["kind"] == kind]
     assert runs, "no cron run was recorded"
-    return runs[0]
+    # The newest by id: the list is ordered by start time, and a run done under
+    # ``freeze_time`` can claim to have started before one done on the real clock.
+    return max(runs, key=lambda run: run["id"])
+
+
+def run_import(client: TestClient, *, trigger: str = "command") -> dict:
+    """One import run in-process: read Linear and GitHub, as the header's button does."""
+    return run_cron(client, kind="import", trigger=trigger)
+
+
+def run_scheduled(client: TestClient, *, trigger: str = "command") -> dict:
+    """One scheduled run in-process: what the worker a due tick starts would do."""
+    return run_cron(client, kind="scheduled", trigger=trigger)

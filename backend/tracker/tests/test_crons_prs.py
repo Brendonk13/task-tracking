@@ -2,14 +2,99 @@ import json
 
 import pytest
 from django.utils.dateparse import parse_datetime
+from freezegun import freeze_time
 
 from tracker.tests import fakes
-from tracker.tests.conftest import run_cron
+from tracker.tests.conftest import run_import
 from tracker.tests.fakes import fixture_json
 
 pytestmark = pytest.mark.django_db
 
 PR_REPO = "mosaic-avantos/avantos"
+IMPORTED = "2026-12-01 21:45:00"
+"""When ``import_pull_requests`` runs: a little before the schedules are turned on."""
+
+
+def listed_pr(number: int) -> dict:
+    """The ``gh pr list`` capture's entry for one PR, as GitHub printed it."""
+    return next(pr for pr in fixture_json("gh/pr_list.json") if pr["number"] == number)
+
+
+def number_for(identifier: str) -> int:
+    """The captured PR whose branch names ``identifier``."""
+    return next(
+        pr["number"]
+        for pr in fixture_json("gh/pr_list.json")
+        if identifier.lower() in pr["headRefName"].lower()
+    )
+
+
+def serve_feed(fake_processes, segment: str, stdout: str) -> None:
+    """Answer ``gh api`` reads whose path contains ``segment``.
+
+    The path is a single argv word (``repos/o/r/pulls/10172/comments``), so the match is
+    on a piece of that word rather than on a word of its own. ``segment=""`` matches
+    every feed, which is how a test silences all the PRs it is not about; the latest
+    registration wins, so a narrower one added afterwards overrides it.
+    """
+    fake_processes.replies.append(
+        fakes.Reply(
+            match=lambda argv: argv[0].endswith("gh")
+            and "api" in argv
+            and any(segment in arg for arg in argv),
+            stdout=stdout,
+        )
+    )
+
+
+def serve_view(fake_processes, number: int, *, head: str | None = None, state: str = "OPEN"):
+    """Answer ``gh pr view <number>`` with the capture's PR, moved to ``head`` if given.
+
+    A push is a new head commit, so a moved PR is the same payload with a different
+    ``headRefOid`` and that commit appended to ``commits``; its committer date is later
+    than anything before it, the way a push's would be.
+    """
+    payload = dict(listed_pr(number))
+    payload["state"] = state
+    if head is not None:
+        payload["headRefOid"] = head
+        payload["commits"] = [
+            *payload["commits"],
+            {
+                **payload["commits"][-1],
+                "oid": head,
+                "committedDate": "2026-12-01T21:30:00Z",
+            },
+        ]
+    fake_processes.on("gh", "pr", "view", str(number), stdout=json.dumps(payload))
+
+
+def views_of(fake_processes, number: int) -> list[fakes.Call]:
+    """Every ``gh pr view`` asked about one PR."""
+    return [
+        call
+        for call in fake_processes.calls_to("gh")
+        if call.argv[1:4] == ["pr", "view", str(number)]
+    ]
+
+
+def import_pull_requests(client, cron_settings, fake_processes) -> dict[int, dict]:
+    """Run one import that only GitHub can answer, and return the PRs it brought in.
+
+    Linear is left unconfigured, so the ticket step stands down with its own alert;
+    the PRs arrive from the real ``gh pr list`` capture, with whatever comment feeds the
+    test has served (silent by default). What is left is the rows the scheduled
+    automations work on, exactly as an import writes them. Every PR is then answered
+    by ``gh pr view`` as still open at its imported head, which is what a schedule asks
+    before it looks at one; a test that wants a push or a merge serves its own view.
+    """
+    cron_settings.LINEAR_API_KEY = ""
+    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
+    with freeze_time(IMPORTED):
+        run_import(client)
+    for pull_request in fixture_json("gh/pr_list.json"):
+        serve_view(fake_processes, pull_request["number"])
+    return {pr["number"]: pr for pr in client.get("/pull-requests").json()}
 
 
 def test_open_prs_by_the_github_user_are_imported_and_listed(
@@ -28,13 +113,12 @@ def test_open_prs_by_the_github_user_are_imported_and_listed(
     lower-cased form the rest of the API uses.
 
     The ticket step runs first and is not the subject, so Linear is served its
-    ordinary pages and any brief ``claude`` it spawns is answered harmlessly.
+    ordinary pages.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
-    run_cron(client)
+    run_import(client)
 
     listed = [
         call for call in fake_processes.calls_to("gh") if "pr" in call.argv and "list" in call.argv
@@ -89,10 +173,9 @@ def test_last_push_is_the_newest_committer_date_on_the_branch(
     API writes its own ISO spelling.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
-    run_cron(client)
+    run_import(client)
 
     prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
     for pull_request in fixture_json("gh/pr_list.json"):
@@ -126,11 +209,9 @@ def test_pr_is_linked_to_the_ticket_whose_identifier_appears_in_branch_title_or_
     way the API lets a caller say which issue a ticket is — ``linear_identifier``
     is never accepted on the wire — so the matcher reads the identifier out of
     ``linear_url``, the same way the import does when it adopts a ticket (C1.7).
-    Linear is served its ordinary pages and any brief ``claude`` is answered
-    harmlessly, because neither is the subject here.
+    Linear is served its ordinary pages, because it is not the subject here.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
     def raise_ticket(identifier: str, slug: str) -> int:
@@ -149,7 +230,7 @@ def test_pr_is_linked_to_the_ticket_whose_identifier_appears_in_branch_title_or_
     flaky = raise_ticket("CON-2386", "unskip-forms-auto-save-validation-test")
     dsl_race = raise_ticket("CON-2416", "wait-for-the-updating-overlay-before-typing")
 
-    run_cron(client)
+    run_import(client)
 
     prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
     assert prs[10264].get("ticket_id") == saml, prs[10264]
@@ -188,13 +269,12 @@ def test_unlinked_pr_raises_one_pr_unlinked_alert_across_repeated_runs(
     afterwards: one alert per unlinked PR, not one per run per PR.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
     unlinked = sorted(pr["number"] for pr in fixture_json("gh/pr_list.json"))
 
     for run in (1, 2):
-        run_cron(client)
+        run_import(client)
 
         prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
         assert all(prs[number]["ticket_id"] is None for number in unlinked), prs
@@ -230,14 +310,13 @@ def test_second_run_does_not_duplicate_prs_and_refreshes_state_of_prs_no_longer_
     PR's number and url: the shape is GitHub's, the identity is ours.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
     imported = fixture_json("gh/pr_list.json")
     dropped = imported[0]
     still_open = imported[1:]
 
-    run_cron(client)
+    run_import(client)
 
     first_run = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
     assert sorted(first_run) == sorted(pr["number"] for pr in imported), first_run
@@ -250,7 +329,7 @@ def test_second_run_does_not_duplicate_prs_and_refreshes_state_of_prs_no_longer_
     fake_processes.on("gh", "pr", "list", stdout=json.dumps(still_open))
     fake_processes.on("gh", "pr", "view", str(dropped["number"]), stdout=json.dumps(merged))
 
-    run_cron(client)
+    run_import(client)
 
     second_run = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
     assert len(client.get("/pull-requests").json()) == len(imported), second_run
@@ -284,11 +363,11 @@ def test_review_issue_and_review_summary_comments_are_imported_once(
 
     Then the run happens again, over the same three feeds. Comments are identified by
     what kind they are and the id GitHub gave them, so re-reading a feed recognises every
-    comment it already has and the count does not move. Without that, every cron tick
-    would double the conversation and every comment would look new to triage.
+    comment it already has and the count does not move. Without that, every import —
+    and every triage, which reads the same feeds each time its schedule fires — would
+    double the conversation, and every comment would look new to triage.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
     def serve_feed(segment: str, name: str) -> None:
@@ -322,7 +401,7 @@ def test_review_issue_and_review_summary_comments_are_imported_once(
     numbers = sorted(pr["number"] for pr in fixture_json("gh/pr_list.json"))
 
     for run in (1, 2):
-        run_cron(client)
+        run_import(client)
 
         prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
         assert sorted(prs) == numbers, prs
@@ -371,7 +450,6 @@ def test_github_client_only_ever_reads(
     assertion here trivially.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
     def serve_feed(segment: str, name: str) -> None:
@@ -391,7 +469,7 @@ def test_github_client_only_ever_reads(
     imported = fixture_json("gh/pr_list.json")
     dropped = imported[0]
 
-    run_cron(client)
+    run_import(client)
 
     merged = dict(fixture_json("gh/pr_view_merged.json"))
     merged["number"] = dropped["number"]
@@ -399,7 +477,7 @@ def test_github_client_only_ever_reads(
     fake_processes.on("gh", "pr", "list", stdout=json.dumps(imported[1:]))
     fake_processes.on("gh", "pr", "view", str(dropped["number"]), stdout=json.dumps(merged))
 
-    run_cron(client)
+    run_import(client)
 
     write_switches = {"-X", "--method", "-f", "-F", "--input"}
 
@@ -443,10 +521,9 @@ def test_pr_can_be_linked_to_a_ticket_by_hand(
     the same item, and no second entry on the timeline, because nothing changed.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
-    run_cron(client)
+    run_import(client)
 
     prs = {pr["number"]: pr for pr in client.get("/pull-requests").json()}
     number = sorted(prs)[0]

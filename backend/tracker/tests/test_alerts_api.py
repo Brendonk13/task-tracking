@@ -1,8 +1,7 @@
 import pytest
 
 from tracker import models
-from tracker.tests import fakes
-from tracker.tests.conftest import run_cron
+from tracker.tests.conftest import run_import
 
 pytestmark = pytest.mark.django_db
 
@@ -12,7 +11,7 @@ def test_alerts_list_hides_hidden_alerts_and_hide_is_idempotent(
 ):
     """Hiding an alert moves it from the main list to the hidden log (§4 C5.6).
 
-    A run against the ordinary fixtures leaves several alerts behind: the three PRs in
+    An import against the ordinary fixtures leaves several alerts behind: the three PRs in
     ``gh/pr_list.json`` name no ticket in this database, so each raises a
     ``pr_unlinked`` (C3.3), and the Linear pages import tickets that each announce
     themselves (C1.8). Which alerts they are does not matter here. Hiding one takes it
@@ -27,10 +26,9 @@ def test_alerts_list_hides_hidden_alerts_and_hide_is_idempotent(
     would be parsed as an id. A hide aimed at an alert that does not exist is a 404.
     """
     linear_transport.serve("linear/assigned_page1.json", "linear/assigned_page2.json")
-    fake_processes.on("claude", stdout=fakes.claude_result(result="brief skipped"))
     fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
 
-    run_cron(client)
+    run_import(client)
 
     listed = client.get("/alerts")
     assert listed.status_code == 200, listed.content

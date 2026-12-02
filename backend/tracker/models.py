@@ -8,6 +8,7 @@ class SessionPurpose(models.TextChoices):
     DIFF_EXPLANATION = "diff_explanation"
     REQUIREMENTS_CHECK = "requirements_check"
     TICKET_QUESTIONS = "ticket_questions"
+    PR_REBASE = "pr_rebase"
 
 
 class SessionStatus(models.TextChoices):
@@ -83,16 +84,16 @@ class Status(models.Model):
 
 
 class Automation(models.TextChoices):
-    """What the cron does to a ticket unasked, each of which one ticket can switch off.
+    """The jobs this app can run a session for on one ticket.
 
-    The cron treats every ticket alike, and that is wrong for some of them: a ticket
-    somebody else is really driving does not want its review comments triaged, and one
-    that is understood already does not want a paid brief. So each automation has a
-    switch per ticket (``Ticket.auto_<value>``), on unless a person turns it off.
+    Two of them can be put on a clock (``SCHEDULED_AUTOMATIONS``): triaging the review
+    comments on the ticket's pull requests, and explaining their diffs. Each has a
+    schedule per ticket (``AutomationSchedule``), off until a person turns it on, and
+    the every-minute tick runs the ones that have fallen due. A brief has no schedule:
+    it is written when a person asks, and only then.
 
-    Only standing work is listed here — what happens because a clock ticked. Something
-    a person asks for by name (a commit range explained, a Linear URL imported) is not
-    an automation and has no switch: asking was the request.
+    All three can be asked for by name on one ticket (an ``on_demand`` run), whatever
+    its schedules say: asking was the request.
     """
 
     TICKET_BRIEF = "ticket_brief"
@@ -100,12 +101,16 @@ class Automation(models.TextChoices):
     EXPLAIN_DIFF = "explain_diff"
 
 
+SCHEDULED_AUTOMATIONS = (Automation.PR_TRIAGE, Automation.EXPLAIN_DIFF)
+"""The automations a ticket can have on a clock."""
+
+
 class TicketCheck(models.TextChoices):
     """What a session can be asked to work out about a ticket, on request only.
 
     ``requirements`` judges each of the ticket's requirements against the code as it
     stands; ``questions`` answers each of its questions. Neither is an ``Automation``:
-    no clock ever runs them, so there is no switch to turn off. They share the
+    no clock ever runs them, so there is no schedule to set. They share the
     automations' on-demand machinery all the same — a button, an ``on_demand``
     ``CronRun`` naming the ticket and the check, a detached worker — because a session
     takes minutes whoever asked for it.
@@ -135,24 +140,83 @@ class Ticket(models.Model):
     # The column the issue sits in on Linear's board, as Linear last told us: the name a
     # person reads ("Todo") and the state type the cron decides by ("unstarted"), which
     # survives a team renaming its columns. A copy, not ours to edit — the import writes
-    # it and every pass refreshes it — and blank for a ticket that never came from Linear.
+    # it and every import refreshes it — and blank for a ticket that never came from Linear.
     linear_state_name = models.CharField(max_length=100, blank=True, default="")
     linear_state_type = models.CharField(max_length=50, blank=True, default="")
     status = models.ForeignKey(
         Status, null=True, blank=True, on_delete=models.PROTECT, related_name="tickets"
     )
     needs_human_eyes = models.BooleanField(default=False)
-    # One switch per ``Automation``, named ``auto_<value>`` (``services.automations``
-    # reads them by that name). On by default: off is something a person chose for
-    # this ticket, and the cron then passes the ticket over for that one job.
-    auto_ticket_brief = models.BooleanField(default=True)
-    auto_pr_triage = models.BooleanField(default=True)
-    auto_explain_diff = models.BooleanField(default=True)
     # The checkout this ticket's sessions run in, when a person chose one at import.
     # Blank for every other ticket, which means the configured default
     # (``services.sessions.directory_for`` is the one place that reads it).
     working_directory = models.TextField(blank=True, default="")
     tags = models.ManyToManyField(Tag, related_name="tickets", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class AutomationSchedule(models.Model):
+    """When one automation runs on one ticket by itself: a cron expression, and a switch.
+
+    There is no row until a person first touches the schedule, and a ticket with no row
+    is off (``services.automations.state`` fills in the default expression). ``cron`` is
+    five fields read in ``CRON_TIME_ZONE``. ``next_run_at`` is the slot the tick is
+    waiting for: it is what makes "what is due this minute?" one indexed query instead
+    of every expression parsed every minute, and it is null exactly when the schedule
+    is off.
+    """
+
+    ticket = models.ForeignKey(
+        Ticket, on_delete=models.CASCADE, related_name="automation_schedules"
+    )
+    automation = models.CharField(max_length=20, choices=Automation.choices)
+    enabled = models.BooleanField(default=False)
+    cron = models.CharField(max_length=100)
+    next_run_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["ticket", "automation"], name="one_schedule_per_ticket_automation"
+            )
+        ]
+
+
+class GlobalAutomationKind(models.TextChoices):
+    """The jobs this app can put on a clock for all of one person's work, not one ticket.
+
+    ``rebase_prs`` brings every open pull request ``GITHUB_USER`` has in
+    ``GITHUB_REPOS`` up to date with the newest ``main``, one at a time, with a session
+    resolving any conflicts. It is about every PR at once, so it has one schedule
+    (``GlobalAutomationSchedule``) rather than one per ticket, and its runs are a kind of
+    their own (``CronRunKind.REBASE_PRS``).
+
+    Named ``...Kind`` rather than ``GlobalAutomation`` because the API's schema for one
+    of these already has that name, and OpenAPI has only one namespace for both.
+    """
+
+    REBASE_PRS = "rebase_prs"
+
+
+class GlobalAutomationSchedule(models.Model):
+    """When one global automation runs by itself: a cron expression, and a switch.
+
+    The same convention as ``AutomationSchedule``: there is no row until a person first
+    touches the schedule, and no row reads as off with the default expression
+    (``services.global_automations``). ``cron`` is five fields read in
+    ``CRON_TIME_ZONE``; ``next_run_at`` is the slot the tick is waiting for, and null
+    exactly when the schedule is off.
+    """
+
+    automation = models.CharField(
+        max_length=20, choices=GlobalAutomationKind.choices, unique=True
+    )
+    enabled = models.BooleanField(default=False)
+    cron = models.CharField(max_length=100)
+    next_run_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -390,24 +454,30 @@ class CronRunTrigger(models.TextChoices):
 class CronRunKind(models.TextChoices):
     """Which of the cron's jobs a run is.
 
-    ``pass`` is the fifteen-minute pass over Linear and GitHub. ``explain_diffs`` is the
-    minute-by-minute check of the pull requests someone asked to have explained. They
-    are separate kinds rather than one pass because they run on different clocks: a
-    minute cron that had to wait out a pass would miss its minute, and a pass that had
-    to wait for an explanation would skip a quarter hour.
+    ``scheduled`` is the clock: a system cron line hits ``POST /crons/tick`` every
+    minute, and a run is started when a ticket's schedule has fallen due or a commit
+    range is waiting to be explained. ``import`` reads Linear and GitHub for new
+    tickets and pull requests, and only ever happens because a person pressed the
+    button. They are separate kinds so an import in flight never makes the clock miss
+    its minute, nor the other way round.
 
-    ``on_demand`` is neither clock: one automation run on one ticket because a person
-    pressed its button. The run names both (``CronRun.ticket``, ``CronRun.automation``)
-    and does that one job for that one ticket, whatever the ticket's switches say.
+    ``on_demand`` is one automation run on one ticket because a person pressed its
+    button. The run names both (``CronRun.ticket``, ``CronRun.automation``) and does
+    that one job for that one ticket, whatever the ticket's schedules say.
+
+    ``rebase_prs`` rebases every open pull request of ``GITHUB_USER`` onto ``main``. The
+    tick starts one when the global schedule falls due, and a person can start one by
+    hand; either way it is single flight like the other non-ticket kinds.
     """
 
-    PASS = "pass"
-    EXPLAIN_DIFFS = "explain_diffs"
+    IMPORT = "import"
+    SCHEDULED = "scheduled"
     ON_DEMAND = "on_demand"
+    REBASE_PRS = "rebase_prs"
 
 
 class CronRun(models.Model):
-    """One pass of the cron over its configured work.
+    """One run of the cron: a tick's worth of due schedules, an import, or one job asked for.
 
     A row exists from the moment a run starts, so a run that dies mid-flight is still
     visible as ``running`` rather than vanishing. ``pid`` is the worker process, kept so
@@ -420,13 +490,13 @@ class CronRun(models.Model):
     )
     trigger = models.CharField(max_length=20, choices=CronRunTrigger.choices)
     kind = models.CharField(
-        max_length=20, choices=CronRunKind.choices, default=CronRunKind.PASS
+        max_length=20, choices=CronRunKind.choices, default=CronRunKind.SCHEDULED
     )
     summary = models.TextField(default="", blank=True)
     error = models.TextField(default="", blank=True)
     pid = models.IntegerField(null=True, blank=True)
     # What an ``on_demand`` run was asked to do, and to which ticket; both null on the
-    # two clock-driven kinds, which work through every ticket. The job is either one of
+    # other two kinds, which are not about any one ticket. The job is either one of
     # the cron's automations or a ``TicketCheck``; the column keeps the name it had
     # when automations were the only thing a person could ask for.
     ticket = models.ForeignKey(
@@ -446,14 +516,14 @@ class CronRun(models.Model):
         # Newest first: the API and the UI both want the latest run at the top.
         ordering = ["-started_at", "-id"]
         constraints = [
-            # One run of each kind at a time. Two triggers can fire at once — a system
-            # cron line and the frontend button — and a second pass would import the
-            # same tickets and spawn the same sessions twice. A check in the view cannot
-            # promise that under a race, so the database refuses the second row: the
-            # partial index only covers rows that are still running, which leaves any
-            # number of finished and failed runs in the history. It is keyed on the kind
-            # because the kinds are different jobs on different clocks: a pass in
-            # flight is no reason for the minute's explain-diffs check not to run.
+            # One run of each kind at a time. Two triggers can fire at once — the next
+            # minute's tick while the last one is still working, two presses of the
+            # import button — and a second run would start the same sessions twice. A
+            # check in the view cannot promise that under a race, so the database
+            # refuses the second row: the partial index only covers rows that are still
+            # running, which leaves any number of finished and failed runs in the
+            # history. It is keyed on the kind because the kinds are different jobs: an
+            # import in flight is no reason for the minute's tick not to run.
             # On-demand runs are left out: each is about one ticket, and a brief asked
             # for on one ticket is no reason to refuse a triage asked for on another.
             models.UniqueConstraint(
@@ -479,6 +549,8 @@ class AlertKind(models.TextChoices):
     PR_TRIAGED = "pr_triaged"
     PR_UNLINKED = "pr_unlinked"
     CRON_ERROR = "cron_error"
+    # A pull request the nightly rebase could not bring up to date with main.
+    PR_REBASE_FAILED = "pr_rebase_failed"
 
 
 class Alert(models.Model):
@@ -555,11 +627,11 @@ class PullRequestState(models.TextChoices):
 
 
 class PullRequest(models.Model):
-    """A pull request on GitHub, as the last cron pass saw it.
+    """A pull request on GitHub, as this app last saw it.
 
     GitHub numbers pull requests per repository, so ``(repo, number)`` is the identity
     and the id GitHub itself would use; the row is a cache of a thing this app does not
-    own and can never write to. Everything from GitHub is refreshed on every pass, so
+    own and can never write to. Everything from GitHub is refreshed on every import, so
     nothing here is edited by hand, with one exception: ``ticket`` is the link between
     GitHub's world and this one, and a human may correct a guess the cron got wrong.
     """
@@ -590,12 +662,6 @@ class PullRequest(models.Model):
     # When the branch was last pushed, as near as GitHub will say: the committer date
     # of the newest commit on it. Null until an import has read the commits.
     last_pushed_at = models.DateTimeField(null=True, blank=True)
-    # The second hand-set column: how often, in minutes, a person wants this PR's diff
-    # explained again. Null means nobody asked, so the explain-diffs cron leaves it be.
-    explain_diff_interval_minutes = models.PositiveIntegerField(null=True, blank=True)
-    # When the explain-diffs cron last asked GitHub about this PR; null until it has,
-    # which is also what makes a PR that was just switched on due at once.
-    explain_diff_checked_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -638,7 +704,7 @@ class DiffExplanation(models.Model):
 class CommitRangeExplanationStatus(models.TextChoices):
     """Where one asked-for explanation of a commit range has got to.
 
-    ``pending`` is a request nobody has picked up; the explain-diffs cron takes those.
+    ``pending`` is a request nobody has picked up; the next minute's tick takes those.
     ``running`` has a session working on it. ``done`` has a file to read. ``failed`` is
     a run that died or never could start, and is what a retry resets to ``pending``.
     """
@@ -659,7 +725,7 @@ class CommitRangeExplanation(models.Model):
     below is the guarantee, so two clicks, two tabs or a click racing a retry all land
     on the one row rather than paying for the same session twice.
 
-    The row is created ``pending`` by the API and picked up by the explain-diffs cron,
+    The row is created ``pending`` by the API and picked up by the next minute's tick,
     because a session takes minutes and a request cannot wait for it. As with every
     session-written artefact the explanation itself is a file under ``CRON_WORK_DIR``,
     and the row is the pointer to it.
@@ -721,12 +787,12 @@ class PRComment(models.Model):
 
     Like its pull request, the row is a cache of something this app can never write to,
     so it is keyed by what GitHub calls it — the kind of feed plus the id from that feed
-    — inside the PR it was said on. That identity is what makes a cron pass idempotent:
+    — inside the PR it was said on. That identity is what makes reading a PR idempotent:
     re-reading a feed recognises every comment it already holds instead of doubling the
-    conversation every fifteen minutes.
+    conversation every time a schedule fires.
 
     ``triaged_by``/``triaged_at`` are the only columns this app writes on its own: they
-    record that a triage session has already answered this comment, so the next pass
+    record that a triage session has already judged this comment, so the next run
     leaves it alone.
     """
 

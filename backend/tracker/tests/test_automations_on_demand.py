@@ -6,32 +6,37 @@ from django.core.management import call_command
 from django.utils.dateparse import parse_datetime
 from freezegun import freeze_time
 
-from tracker import models
+from tracker import models, schemas
 from tracker.services import crons
 from tracker.tests import fakes
-from tracker.tests.conftest import run_cron
+from tracker.tests.conftest import run_import
+from tracker.tests.test_automation_schedules import (
+    FIRST_SLOT,
+    create_ticket,
+    next_run_at,
+    raise_ticket_for,
+    switched_on,
+)
 from tracker.tests.test_crons_briefs import briefed_identifiers
 from tracker.tests.test_crons_explain_diffs import (
     EXPLAINED_IDENTIFIER,
-    START,
     answer_explanations,
-    explained_number,
     explanation_calls,
+)
+from tracker.tests.test_crons_prs import (
     import_pull_requests,
-    mark,
-    serve_view,
+    number_for,
+    serve_feed,
+    views_of,
 )
-from tracker.tests.test_ticket_automations import (
-    create_ticket,
-    raise_ticket_for,
-    serve_pending_review,
-    switched,
-    triage_calls,
-)
+from tracker.tests.test_crons_triage import feed_for, serve_pending_review, triage_calls
 
 pytestmark = pytest.mark.django_db
 
 NEVER_RUN = {"ticket_brief": None, "pr_triage": None, "explain_diff": None}
+
+START = "2026-12-01T21:58:00Z"
+"""When the buttons in these tests are pressed: 4:58 PM Eastern, before any slot."""
 
 
 def ask(client, ticket_id: int, automation: str):
@@ -60,11 +65,9 @@ def ran(client, ticket_id: int, automation: str) -> dict:
 
 
 def imported_linear_ticket(client, cron_settings, linear_transport, identifier="CON-7"):
-    """A ticket imported from Linear by a pass that briefed nobody."""
+    """A ticket brought in from Linear by an import, which never briefs anybody."""
     linear_transport.serve("linear/assigned_page1.json")
-    claude_bin, cron_settings.CLAUDE_BIN = cron_settings.CLAUDE_BIN, ""
-    run_cron(client)
-    cron_settings.CLAUDE_BIN = claude_bin
+    run_import(client)
     return models.Ticket.objects.get(linear_identifier=identifier)
 
 
@@ -72,7 +75,7 @@ def ticket_with_pull_request(client, cron_settings, fake_processes) -> tuple[int
     """A hand-raised ticket and the imported open PR whose branch names it."""
     ticket_id = raise_ticket_for(client, EXPLAINED_IDENTIFIER)
     pull_request = import_pull_requests(client, cron_settings, fake_processes)[
-        explained_number()
+        number_for(EXPLAINED_IDENTIFIER)
     ]
     assert pull_request["ticket_id"] == ticket_id, pull_request
     return ticket_id, pull_request
@@ -82,8 +85,12 @@ def test_every_automation_can_be_run_on_demand():
     """An automation added to the enum without its step would be a button that 500s.
 
     The ticket checks are run by the same button machinery, so they are held to it too.
+    And every automation has a place on the ticket to show its last run, the brief
+    included although it has no schedule: a button whose run the page cannot show is
+    one nobody can follow.
     """
     assert set(crons.ON_DEMAND_STEPS) == set(models.Automation) | set(models.TicketCheck)
+    assert set(schemas.TicketAutomationRuns.model_fields) == set(models.Automation.values)
 
 
 def test_a_ticket_nobody_ran_anything_on_shows_no_runs_and_no_explanation(client):
@@ -162,9 +169,9 @@ def test_single_flight_is_per_ticket_and_automation_and_apart_from_the_crons(
 ):
     """A brief asked for on one ticket holds up nothing but that brief.
 
-    Not the same automation on another ticket, not a pass, and not the header: an
-    on-demand run in flight is not a pass in flight, so a pass still starts and the
-    summary only reports the pass.
+    Not the same automation on another ticket, not an import, and not the header: an
+    on-demand run in flight is not an import in flight, so an import still starts and
+    the summary only reports the import.
     """
     con7 = imported_linear_ticket(client, cron_settings, linear_transport)
     con8 = models.Ticket.objects.get(linear_identifier="CON-8")
@@ -172,26 +179,26 @@ def test_single_flight_is_per_ticket_and_automation_and_apart_from_the_crons(
     first = asked(client, con7.id, "ticket_brief")
     assert client.get("/crons/summary").json()["running"] is False
     second = asked(client, con8.id, "ticket_brief")
-    started_pass = client.post("/crons/run")
+    started_import = client.post("/crons/import")
 
     assert second["id"] != first["id"]
-    assert started_pass.status_code == 202, started_pass.content
-    assert started_pass.json()["kind"] == "pass"
+    assert started_import.status_code == 202, started_import.content
+    assert started_import.json()["kind"] == "import"
     assert ask(client, con7.id, "ticket_brief").status_code == 200
-    assert client.post("/crons/run").json()["id"] == started_pass.json()["id"]
+    assert client.post("/crons/import").json()["id"] == started_import.json()["id"]
 
 
-def test_a_brief_on_demand_is_written_whatever_the_switch_and_replaces_the_old_one(
+def test_a_brief_on_demand_is_written_and_asking_again_replaces_it(
     client, cron_settings, fake_processes, linear_transport
 ):
-    """Asking is the request: the switch is off, and the ticket is briefed anyway.
+    """A button is the only way a brief is written, and pressing it again rewrites it.
 
     The session is an ordinary brief session — the skill, the ticket's identifier,
-    linked to the ticket and to the run. Asked again, a ticket that already has a
-    brief gets a second session and the new paths, where the cron would pass it over.
+    linked to the ticket and to the run. Asked again, a ticket that already has a brief
+    gets a second session and the new paths: a person who wanted the old one would not
+    have asked.
     """
     ticket = imported_linear_ticket(client, cron_settings, linear_transport)
-    switched(client, ticket.id, ticket_brief=False)
 
     def brief(date: str) -> dict:
         return {
@@ -232,7 +239,6 @@ def test_a_brief_on_demand_is_written_whatever_the_switch_and_replaces_the_old_o
     assert briefed_identifiers(fake_processes) == ["CON-7", "CON-7"]
     detail = client.get(f"/tickets/{ticket.id}").json()
     assert detail["brief"]["html_path"].endswith("2026-09-18-CON-7.html")
-    assert detail["automations"]["ticket_brief"] is False
 
 
 def test_a_session_that_dies_is_reported_beside_the_run_that_started_it(
@@ -278,19 +284,20 @@ def test_a_run_whose_worker_died_reads_failed_and_the_button_works_again(
     assert client.get(f"/crons/runs/{abandoned['id']}").json()["status"] == "failed"
 
 
-def test_an_explanation_on_demand_needs_no_interval_and_becomes_the_tickets_latest(
+def test_an_explanation_on_demand_needs_no_schedule_and_becomes_the_tickets_latest(
     client, cron_settings, fake_processes
 ):
-    """An unmarked PR on a ticket with explanations off is explained because it was asked.
+    """A ticket whose explain schedule is off is explained because somebody asked.
 
     The ticket then names its latest explanation: the PR, the commit it explains and
     when, and ``GET /tickets/{id}/explanation`` serves the page. Asked again with the
-    head unmoved it is written again — the cron would not — and the time moves.
+    head unmoved it is written again — the schedule would pass it over, since its head
+    is explained — and the time moves.
     """
     ticket_id, pull_request = ticket_with_pull_request(client, cron_settings, fake_processes)
-    switched(client, ticket_id, explain_diff=False)
-    assert pull_request["explain_diff_interval_minutes"] is None
-    serve_view(fake_processes, pull_request["number"])
+    assert client.get(f"/tickets/{ticket_id}").json()["automations"]["explain_diff"][
+        "enabled"
+    ] is False
     answer_explanations(fake_processes, cron_settings)
 
     with freeze_time(START) as clock:
@@ -300,6 +307,7 @@ def test_an_explanation_on_demand_needs_no_interval_and_becomes_the_tickets_late
         assert ended["problems"] == []
         [call] = explanation_calls(fake_processes)
         assert f"PR #{pull_request['number']}" in call.arg_after("-p")
+        assert len(views_of(fake_processes, pull_request["number"])) == 1
         latest = client.get(f"/tickets/{ticket_id}").json()["latest_explanation"]
         assert latest["pull_request_id"] == pull_request["id"]
         assert latest["pull_request_number"] == pull_request["number"]
@@ -320,23 +328,25 @@ def test_an_explanation_on_demand_needs_no_interval_and_becomes_the_tickets_late
     assert parse_datetime(again["explained_at"]) == parse_datetime(START) + timedelta(hours=2)
 
 
-def test_an_explanation_run_that_stands_down_leaves_the_minute_crons_work_due(
+def test_an_explanation_run_that_stands_down_leaves_the_tickets_due_schedule_due(
     client, cron_settings, fake_processes
 ):
-    """Standing down defers the clock-driven run's PRs; an on-demand run owes no such thing.
+    """Standing down settles the clock's due work; a run a person asked for owes no such thing.
 
-    The PR is marked and never checked, so it is due. A run a person asked for that
-    cannot start must not mark it checked: the minute cron still owes it a look.
+    The ticket's explain schedule is due at 5:00 PM and a person presses the button at
+    5:00 with ``CLAUDE_BIN`` blank. Their run says why it could not start, and must not
+    use up the schedule's turn: the clock still owes the ticket a look, so the schedule
+    is still due.
     """
-    ticket_id, pull_request = ticket_with_pull_request(client, cron_settings, fake_processes)
-    mark(client, pull_request["id"], 10)
+    ticket_id, _pull_request = ticket_with_pull_request(client, cron_settings, fake_processes)
+    switched_on(client, ticket_id, "explain_diff")
     cron_settings.CLAUDE_BIN = ""
 
-    ended = ran(client, ticket_id, "explain_diff")
+    with freeze_time(FIRST_SLOT):
+        ended = ran(client, ticket_id, "explain_diff")
 
     assert ended["problems"] == ["Skipped explain pull request diffs: set CLAUDE_BIN."]
-    row = models.PullRequest.objects.get(pk=pull_request["id"])
-    assert row.explain_diff_checked_at is None
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T22:00:00+00:00"
 
 
 def test_a_pr_with_no_checkout_is_named_as_the_runs_problem(
@@ -356,18 +366,21 @@ def test_a_pr_with_no_checkout_is_named_as_the_runs_problem(
     assert explanation_calls(fake_processes) == []
 
 
-def test_a_triage_on_demand_rereads_the_comments_and_ignores_the_switch(
+def test_a_triage_on_demand_rereads_the_comments_whatever_the_schedule(
     client, cron_settings, fake_processes
 ):
-    """The pass saw a silent PR; a reviewer has commented since, and triage is off.
+    """The import saw a silent PR; a reviewer has commented since, and triage is off.
 
-    The run reads the feeds itself, so the comment the last pass never saw is triaged
-    now, switch or no switch. Asked again there is nobody left waiting, so no session
-    is started and the run says it dealt with nothing.
+    The run asks GitHub about the PR and reads its feeds itself, so the comment the
+    import never saw is triaged now, schedule or no schedule. Asked again there is
+    nobody left waiting, so no session is started and the run says it dealt with
+    nothing.
     """
     ticket_id, pull_request = ticket_with_pull_request(client, cron_settings, fake_processes)
     assert pull_request["comment_count"] == 0
-    switched(client, ticket_id, pr_triage=False)
+    assert client.get(f"/tickets/{ticket_id}").json()["automations"]["pr_triage"][
+        "enabled"
+    ] is False
     serve_pending_review(fake_processes, pull_request["number"])
     analysis = fakes.fixture_json("claude/triage_ok.json")["structured_output"]
     fake_processes.on("claude", stdout=fakes.claude_result(analysis))
@@ -384,3 +397,33 @@ def test_a_triage_on_demand_rereads_the_comments_and_ignores_the_switch(
 
     assert again["summary"] == "0 triages"
     assert len(triage_calls(fake_processes)) == 1
+
+
+def test_a_triage_on_demand_that_runs_out_of_allowance_says_what_it_left(
+    client, cron_settings, fake_processes
+):
+    """A run a person asked for has no next minute, so what it could not reach is said.
+
+    The ticket has two PRs with comments waiting and a run may start one session. The
+    clock would leave the second for the next minute and say nothing; a button's run
+    has no next minute, so it tells the person in a problem beside the run.
+    """
+    cron_settings.CRON_MAX_SESSIONS_PER_RUN = 1
+    ticket_id, pull_request = ticket_with_pull_request(client, cron_settings, fake_processes)
+    other = number_for("CON-2223")
+    other_id = next(pr["id"] for pr in client.get("/pull-requests").json() if pr["number"] == other)
+    linked = client.patch(
+        f"/pull-requests/{other_id}", json={"ticket_id": ticket_id, "actor_session_id": "human"}
+    )
+    assert linked.status_code == 200, linked.content
+    serve_feed(fake_processes, f"/pulls/{pull_request['number']}/comments", feed_for(pull_request["number"], 0))
+    serve_feed(fake_processes, f"/pulls/{other}/comments", feed_for(other, 1_000))
+    analysis = fakes.fixture_json("claude/triage_ok.json")["structured_output"]
+    fake_processes.on("claude", stdout=fakes.claude_result(analysis))
+
+    ended = ran(client, ticket_id, "pr_triage")
+
+    assert ended["summary"] == "1 triage"
+    assert len(triage_calls(fake_processes)) == 1
+    [problem] = ended["problems"]
+    assert problem.startswith("Left 1 pull request for another run:"), problem

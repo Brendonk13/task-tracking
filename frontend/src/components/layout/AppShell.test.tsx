@@ -30,6 +30,16 @@ describe("AppShell", () => {
     expect(sessions.querySelector("svg")).not.toBeNull()
   })
 
+  it("renders an Automations link with its icon, pointing at /automations", () => {
+    renderWithProviders(<AppShell />)
+
+    const nav = screen.getByRole("navigation")
+    const automations = within(nav).getByRole("link", { name: /automations/i })
+    expect(automations).toHaveAttribute("href", "/automations")
+    expect(automations).toHaveTextContent("Automations")
+    expect(automations.querySelector("svg")).not.toBeNull()
+  })
+
   it("collapsing the sidebar hides labels but keeps icons", async () => {
     const user = userEvent.setup()
     renderWithProviders(<AppShell />)

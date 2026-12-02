@@ -25,6 +25,8 @@ PR_FIELDS = (
     "state",
     "author",
     "commits",
+    "isDraft",
+    "baseRefName",
 )
 """Every field a :class:`PullRequestSummary` is made of.
 
@@ -93,6 +95,13 @@ class PullRequestSummary:
     # The newest committer date on the branch; see ``last_pushed_at`` for why that
     # stands in for the push time GitHub no longer reports.
     last_pushed_at: datetime | None = None
+    # Whether the author still marks it as a draft. A draft is work nobody is meant to
+    # review yet, so the nightly rebase leaves it alone.
+    is_draft: bool = False
+    # The branch the PR would merge into. Blank when ``gh`` did not say, which nothing
+    # may read as ``main``: a PR stacked on another PR's branch must never be rebased
+    # onto main, because that would pull the lower PR's commits into it.
+    base_branch: str = ""
 
     @classmethod
     def from_json(cls, item: dict) -> "PullRequestSummary":
@@ -108,6 +117,8 @@ class PullRequestSummary:
             state=(item.get("state") or "").lower(),
             author=(item.get("author") or {}).get("login") or "",
             last_pushed_at=last_pushed_at(item.get("commits")),
+            is_draft=bool(item.get("isDraft")),
+            base_branch=item.get("baseRefName") or "",
         )
 
 

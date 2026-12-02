@@ -2,7 +2,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { CheckCheck, ExternalLink, EyeOff } from "lucide-react";
 import { useAlerts, useHideAlert, useViewAllAlerts } from "@/api/hooks/alerts";
 import { usePullRequests } from "@/api/hooks/pull-requests";
-import { RunCronsButton } from "@/components/crons/RunCronsButton";
+import { ImportButton } from "@/components/crons/ImportButton";
 import { ResumeSessionButton } from "@/components/sessions/ResumeSessionButton";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,8 +44,8 @@ export function AlertsPage() {
           Alerts
         </h1>
         <div className="flex items-center gap-3">
-          {/* A cron pass is what produces alerts, so the control that starts one lives here. */}
-          <RunCronsButton />
+          {/* An import is what raises new-ticket alerts, so the control that starts one lives here. */}
+          <ImportButton />
           {/* Ids only grow, so the newest id on screen bounds "all" to what was actually seen. */}
           {hasUnviewed && alerts.data !== undefined && (
             <Button

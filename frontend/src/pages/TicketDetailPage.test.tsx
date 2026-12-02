@@ -2,14 +2,18 @@ import { act, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { http, HttpResponse } from "msw"
 import { afterEach, vi } from "vitest"
+import { useState } from "react"
 import { Route, Routes } from "react-router-dom"
+import { useTicket } from "@/api/hooks/tickets"
 import type { components } from "@/api/schema.d.ts"
 import { AppShell } from "@/components/layout/AppShell"
+import { TicketAutomations } from "@/components/tickets/TicketAutomations"
 import { TicketDetailPage } from "@/pages/TicketDetailPage"
 import {
   BUILT_IN_STATUSES,
   HUMAN_ACTOR,
   makeAutomationRun,
+  makeAutomations,
   makeTask,
   makeTaskHistoryEntry,
   makeTicket,
@@ -319,7 +323,7 @@ describe("TicketDetailPage", () => {
     const timeline = await screen.findByRole("list", { name: /timeline/i })
     expect(within(timeline).getAllByRole("listitem")).toHaveLength(1)
 
-    const box = screen.getByRole("textbox", { name: /comment/i })
+    const box = screen.getByRole("textbox", { name: "Comment" })
     await user.type(box, "Looks good")
     await user.click(screen.getByRole("button", { name: /post comment/i }))
 
@@ -336,7 +340,7 @@ describe("TicketDetailPage", () => {
     expect(within(posted!).getByRole("article")).toHaveTextContent("Looks good")
     expect(within(posted!).getByText("human", { selector: "[data-slot='timeline-actor']" })).toBeVisible()
 
-    expect(screen.getByRole("textbox", { name: /comment/i })).toHaveValue("")
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("")
   })
 
   // Status form convention: a native <select> with accessible name "Status" whose <option>s are
@@ -631,13 +635,10 @@ describe("TicketDetailPage", () => {
   })
 
   // Explain-diff convention: each PR row also shows "pushed <relative time>" from the listing's
-  // `last_pushed_at` inside a <time> whose title is the absolute moment (hidden when null); an
-  // "Explanation" link to /api/pull-requests/{id}/explanation (new tab) when the listing has an
-  // `explanation`, with an "outdated" badge when that explanation's head_sha is not the PR's
-  // own; and a number field labelled "Explain-diff interval (minutes)" (placeholder "off").
-  // Blank is off (null), a positive whole number is minutes; the field saves on blur and on
-  // Enter, only when the value changed, via PUT /api/pull-requests/{id}/explain-diff, and an
-  // invalid value shows an inline alert and sends nothing.
+  // `last_pushed_at` inside a <time> whose title is the absolute moment (hidden when null), and
+  // an "Explanation" link to /api/pull-requests/{id}/explanation (new tab) when the listing has
+  // an `explanation`, with an "outdated" badge when that explanation's head_sha is not the PR's
+  // own. When explanations are written is the ticket's schedule, not the PR's.
   function ticketWithPullRequests(...ids: [id: number, number: number][]) {
     return ticketDetailHandler(
       makeTicketDetail({
@@ -707,79 +708,6 @@ describe("TicketDetailPage", () => {
 
     expect(within(rows[2]!).queryByRole("link", { name: /^explanation$/i })).toBeNull()
   })
-
-  it("saves a typed explain-diff interval on blur, once, and Enter saves too", async () => {
-    const user = userEvent.setup()
-    const prs = statefulPullRequests([
-      makePullRequest({ id: 101, number: 42 }),
-      makePullRequest({ id: 102, number: 43 }),
-    ])
-    server.use(ticketWithPullRequests([101, 42], [102, 43]), ...prs.handlers)
-
-    const rows = await pullRequestRows()
-    const field = within(rows[0]!).getByLabelText("Explain-diff interval (minutes)")
-    expect(field).toHaveAttribute("placeholder", "off")
-    expect(field).toHaveValue(null)
-
-    await user.click(field)
-    await user.tab()
-    expect(prs.intervalRequests).toEqual([]) // nothing changed, nothing sent
-
-    await user.type(field, "15")
-    await user.tab()
-    await waitFor(() =>
-      expect(prs.intervalRequests).toEqual([{ pullRequestId: 101, body: { interval_minutes: 15 } }]),
-    )
-
-    await user.click(field)
-    await user.tab()
-    expect(prs.intervalRequests).toHaveLength(1)
-
-    const other = within(rows[1]!).getByLabelText("Explain-diff interval (minutes)")
-    await user.type(other, "30{Enter}")
-    await waitFor(() => expect(prs.intervalRequests).toHaveLength(2))
-    expect(prs.intervalRequests[1]).toEqual({ pullRequestId: 102, body: { interval_minutes: 30 } })
-    await user.tab()
-    expect(prs.intervalRequests).toHaveLength(2) // Enter already sent it
-  })
-
-  it("clearing the explain-diff interval turns it off with null", async () => {
-    const user = userEvent.setup()
-    const prs = statefulPullRequests([
-      makePullRequest({ id: 101, number: 42, explain_diff_interval_minutes: 10 }),
-    ])
-    server.use(ticketWithPullRequests([101, 42]), ...prs.handlers)
-
-    const [row] = await pullRequestRows()
-    const field = within(row!).getByLabelText("Explain-diff interval (minutes)")
-    expect(field).toHaveValue(10)
-
-    await user.clear(field)
-    await user.tab()
-
-    await waitFor(() =>
-      expect(prs.intervalRequests).toEqual([{ pullRequestId: 101, body: { interval_minutes: null } }]),
-    )
-  })
-
-  it.each(["0", "-3", "1.5"])(
-    "an explain-diff interval of %s is refused inline and never sent",
-    async (typed) => {
-      const user = userEvent.setup()
-      const prs = statefulPullRequests([makePullRequest({ id: 101, number: 42 })])
-      server.use(ticketWithPullRequests([101, 42]), ...prs.handlers)
-
-      const [row] = await pullRequestRows()
-      const field = within(row!).getByLabelText("Explain-diff interval (minutes)")
-
-      await user.type(field, `${typed}{Enter}`)
-      await user.tab()
-
-      expect(within(row!).getByRole("alert")).toHaveTextContent(/whole number of minutes/i)
-      expect(field).toHaveAttribute("aria-invalid", "true")
-      expect(prs.intervalRequests).toEqual([])
-    },
-  )
 
   // ---- Reviewer pins (end of F3/F4) ----
 
@@ -858,12 +786,12 @@ describe("TicketDetailPage", () => {
     renderDetail(7)
 
     await screen.findByRole("heading", { level: 1, name: "Fix login" })
-    await user.type(screen.getByRole("textbox", { name: /comment/i }), "Looks good")
+    await user.type(screen.getByRole("textbox", { name: "Comment" }), "Looks good")
     await user.click(screen.getByRole("button", { name: /post comment/i }))
 
     const alert = await screen.findByRole("alert")
     expect(alert.textContent?.trim()).not.toBe("")
-    expect(screen.getByRole("textbox", { name: /comment/i })).toHaveValue("Looks good")
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Looks good")
   })
 
   it("focus returns to the comment box after posting", async () => {
@@ -875,14 +803,14 @@ describe("TicketDetailPage", () => {
     renderDetail(7)
 
     await screen.findByRole("heading", { level: 1, name: "Fix login" })
-    await user.type(screen.getByRole("textbox", { name: /comment/i }), "Looks good")
+    await user.type(screen.getByRole("textbox", { name: "Comment" }), "Looks good")
     await user.click(screen.getByRole("button", { name: /post comment/i }))
 
     // Post completed and the form reset...
     await waitFor(() => expect(ticket.commentRequests).toHaveLength(1))
-    await waitFor(() => expect(screen.getByRole("textbox", { name: /comment/i })).toHaveValue(""))
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""))
     // ...and the keyboard user is back in the box, ready for the next comment.
-    await waitFor(() => expect(screen.getByRole("textbox", { name: /comment/i })).toHaveFocus())
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveFocus())
   })
 
   // A background refetch (window focus, invalidation after another mutation, polling) is
@@ -1217,123 +1145,330 @@ describe("TicketDetailPage tasks", () => {
   })
 })
 
-// Automations convention: an "Automations" section (heading level 2) with one checkbox per cron
-// automation, labelled "Ticket brief", "PR comment triage" and "Diff explanations"; checked
-// means on. Clicking one PATCHes /api/tickets/{id}/automations with only that key plus
-// actor_session_id "human", and the response (the updated detail) re-renders the page. Turning
-// explain_diff off does not touch any PR's interval; a PR row that has an interval says the
-// cron is paused for it instead.
+// Automations convention: an "Automations" section (heading level 2) with one row (a listitem)
+// per automation: "Ticket brief", then "PR comment triage" and "Diff explanations". The brief
+// has no schedule, so its row has no checkbox and no cron, only its Run now. Each of the other
+// two has a checkbox labelled by its name (checked means its schedule is on; every schedule
+// starts off), and a monospace textbox named "Cron schedule for {label}" holding its cron
+// expression, editable on or off. Ticking the box PATCHes /api/tickets/{id}/automations at once
+// with only `{ [key]: { enabled } }` plus actor_session_id "human". The cron is sent — as
+// `{ [key]: { cron } }` — only on Enter or the "Save cron schedule for {label}" button, which is
+// enabled only while the text differs from the saved expression. A 422 shows its reason (the
+// first `detail[].msg`, less pydantic's "Value error, ") as an alert under the field, which is
+// marked invalid and described by it. A schedule that is on lists its `next_runs` as
+// "Next run at <time>", one per line, in a list named "Next runs of {label}" — the Eastern
+// time of day, with the date only when it is not today in Eastern; one that is off says "Off".
+// The ticket is re-read two seconds after the soonest next run of either schedule passes.
 describe("TicketDetailPage automations", () => {
+  // 4:42 PM EST on Dec 1, so 5 and 6 PM are today and 9 AM is tomorrow.
+  const NOW = new Date("2026-12-01T21:42:00Z")
+  const TODAY_5PM = "2026-12-01T22:00:00Z"
+  const TODAY_6PM = "2026-12-01T23:00:00Z"
+  const TOMORROW_9AM = "2026-12-02T14:00:00Z"
+
   beforeEach(() => {
     server.use(statusesHandler())
+    vi.setSystemTime(NOW)
   })
 
-  const ALL_ON = { ticket_brief: true, pr_triage: true, explain_diff: true }
+  afterEach(() => {
+    vi.useRealTimers()
+  })
 
-  it("shows every automation checked for a ticket that has switched none off", async () => {
+  async function automationsSection() {
+    return screen.findByRole("region", { name: "Automations" })
+  }
+
+  async function scheduleRow(label: string) {
+    const section = await automationsSection()
+    return within(section).getByRole("checkbox", { name: label }).closest("li")!
+  }
+
+  function nextRunLines(row: HTMLElement) {
+    const list = within(row).queryByRole("list", { name: /^next runs of/i })
+    return list === null ? [] : within(list).getAllByRole("listitem").map((item) => item.textContent)
+  }
+
+  it("shows both schedules off at their default expressions, and the brief with no schedule", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
     renderDetail(7)
 
-    const section = await screen.findByRole("region", { name: "Automations" })
-    const boxes = within(section).getAllByRole("checkbox")
-    expect(boxes).toHaveLength(3)
-    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
-    expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
-    expect(within(section).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+    const section = await automationsSection()
+    expect(within(section).getAllByRole("checkbox")).toHaveLength(2)
+    for (const [label, cron] of [
+      ["PR comment triage", "*/10 * * * *"],
+      ["Diff explanations", "0 * * * *"],
+    ] as const) {
+      const row = await scheduleRow(label)
+      expect(within(row).getByRole("checkbox", { name: label })).not.toBeChecked()
+      expect(within(row).getByRole("textbox", { name: `Cron schedule for ${label}` })).toHaveValue(cron)
+      expect(row).toHaveTextContent(/\boff\b/i)
+      expect(nextRunLines(row)).toEqual([])
+      expect(row).not.toHaveTextContent(/next run at/i)
+    }
+
+    const briefRow = within(section).getByRole("button", { name: "Run Ticket brief now" }).closest("li")!
+    expect(briefRow).toHaveTextContent("Ticket brief")
+    expect(briefRow).toHaveTextContent(/only when asked/i)
+    expect(within(briefRow).queryByRole("checkbox")).toBeNull()
+    expect(within(briefRow).queryByRole("textbox")).toBeNull()
   })
 
-  it("shows a switch that is off as unchecked", async () => {
+  it("lists a schedule's next three runs in Eastern time, dating only the ones not today", async () => {
     server.use(
       ticketDetailHandler(
         makeTicketDetail({
           id: 7,
           title: "Fix login",
-          automations: { ...ALL_ON, ticket_brief: false },
+          automations: makeAutomations({
+            pr_triage: { enabled: true, next_runs: [TODAY_5PM, TODAY_6PM, TOMORROW_9AM] },
+          }),
         }),
       ),
     )
     renderDetail(7)
 
-    const section = await screen.findByRole("region", { name: "Automations" })
-    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).not.toBeChecked()
-    expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
-    expect(within(section).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+    const row = await scheduleRow("PR comment triage")
+    expect(within(row).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
+    expect(nextRunLines(row)).toEqual([
+      "Next run at 5:00 PM EST",
+      "Next run at 6:00 PM EST",
+      "Next run at Dec 2, 9:00 AM EST",
+    ])
+    expect(within(row).getByText("5:00 PM EST")).toHaveAttribute("dateTime", TODAY_5PM)
+    // The schedule that is off lists nothing.
+    expect(nextRunLines(await scheduleRow("Diff explanations"))).toEqual([])
   })
 
-  it('unchecking one sends only that key with actor_session_id "human" and it reads off', async () => {
+  it('ticking a schedule turns it on with only `enabled`, as "human", and lists its next runs', async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }), {
+      nextRuns: () => [TODAY_5PM, TODAY_6PM, TOMORROW_9AM],
+    })
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const row = await scheduleRow("Diff explanations")
+    await user.click(within(row).getByRole("checkbox", { name: "Diff explanations" }))
+
+    await waitFor(() => expect(ticket.automationRequests).toHaveLength(1))
+    expect(ticket.automationRequests[0]).toEqual({
+      explain_diff: { enabled: true },
+      actor_session_id: "human",
+    })
+    await waitFor(() => expect(nextRunLines(row)).toHaveLength(3))
+    expect(nextRunLines(row)[0]).toBe("Next run at 5:00 PM EST")
+    expect(within(row).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
+    expect(within(await scheduleRow("PR comment triage")).getByRole("checkbox")).not.toBeChecked()
+    const timeline = screen.getByRole("list", { name: /timeline/i })
+    const [event] = within(timeline).getAllByRole("listitem")
+    expect(event).toHaveAttribute("data-kind", "field_change")
+    expect(event).toHaveTextContent("human turned on diff explanations (0 * * * *)")
+  })
+
+  it("unticking a schedule turns it off, and its next runs go with it", async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(
+      makeTicketDetail({
+        id: 7,
+        title: "Fix login",
+        automations: makeAutomations({
+          pr_triage: { enabled: true, next_runs: [TODAY_5PM, TODAY_6PM, TOMORROW_9AM] },
+        }),
+      }),
+    )
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const row = await scheduleRow("PR comment triage")
+    expect(nextRunLines(row)).toHaveLength(3)
+    await user.click(within(row).getByRole("checkbox", { name: "PR comment triage" }))
+
+    await waitFor(() =>
+      expect(within(row).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked(),
+    )
+    expect(ticket.automationRequests).toEqual([
+      { pr_triage: { enabled: false }, actor_session_id: "human" },
+    ])
+    expect(nextRunLines(row)).toEqual([])
+    expect(row).not.toHaveTextContent(/next run at/i)
+    expect(row).toHaveTextContent(/\boff\b/i)
+  })
+
+  it("saves a cron only when asked — Save or Enter — and only once it differs from the saved one", async () => {
     const user = userEvent.setup()
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
     renderDetail(7)
 
-    const section = await screen.findByRole("region", { name: "Automations" })
-    await user.click(within(section).getByRole("checkbox", { name: "PR comment triage" }))
+    const row = await scheduleRow("PR comment triage")
+    const field = within(row).getByRole("textbox", { name: "Cron schedule for PR comment triage" })
+    const save = within(row).getByRole("button", { name: "Save cron schedule for PR comment triage" })
+    expect(save).toBeDisabled()
 
+    // Typing sends nothing, and typing the saved expression back is not a change.
+    await user.clear(field)
+    await user.type(field, "*/5 * * * *")
+    expect(save).toBeEnabled()
+    await user.clear(field)
+    await user.type(field, "*/10 * * * *")
+    expect(save).toBeDisabled()
+    expect(ticket.automationRequests).toEqual([])
+
+    // The schedule is off, and its expression can be changed all the same.
+    await user.clear(field)
+    await user.type(field, "*/5 * * * *")
+    await user.click(save)
     await waitFor(() => expect(ticket.automationRequests).toHaveLength(1))
-    expect(ticket.automationRequests[0]).toEqual({ pr_triage: false, actor_session_id: "human" })
+    expect(ticket.automationRequests[0]).toEqual({
+      pr_triage: { cron: "*/5 * * * *" },
+      actor_session_id: "human",
+    })
+    await waitFor(() => expect(save).toBeDisabled())
+    expect(field).toHaveValue("*/5 * * * *")
+    expect(within(row).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked()
 
-    await waitFor(() =>
-      expect(within(section).getByRole("checkbox", { name: "PR comment triage" })).not.toBeChecked(),
-    )
-    expect(within(section).getByRole("checkbox", { name: "Ticket brief" })).toBeChecked()
-    const timeline = screen.getByRole("list", { name: /timeline/i })
-    const [event] = within(timeline).getAllByRole("listitem")
-    expect(event).toHaveAttribute("data-kind", "field_change")
-    expect(event).toHaveTextContent("human turned off PR comment triage")
+    await user.clear(field)
+    await user.type(field, "0 9 * * 1-5{Enter}")
+    await waitFor(() => expect(ticket.automationRequests).toHaveLength(2))
+    expect(ticket.automationRequests[1]).toEqual({
+      pr_triage: { cron: "0 9 * * 1-5" },
+      actor_session_id: "human",
+    })
+    await waitFor(() => expect(save).toBeDisabled())
+    // Enter on an unchanged field sends nothing more.
+    await user.type(field, "{Enter}")
+    expect(ticket.automationRequests).toHaveLength(2)
+    expect(ticket.current().automations.explain_diff.cron).toBe("0 * * * *")
   })
 
-  function renderWithPullRequests(automations: typeof ALL_ON) {
-    const prs = statefulPullRequests([
-      makePullRequest({ id: 101, number: 42, explain_diff_interval_minutes: 15 }),
-      makePullRequest({ id: 102, number: 43, explain_diff_interval_minutes: null }),
-    ])
-    server.use(
-      ticketDetailHandler(
-        makeTicketDetail({
-          id: 7,
-          title: "Fix login",
-          automations,
-          pull_requests: (
-            [
-              [101, 42],
-              [102, 43],
-            ] as const
-          ).map(([id, number]) => ({
-            id,
-            number,
-            url: `https://github.com/mosaic-avantos/avantos/pull/${number}`,
-            state: "open",
-          })),
-        }),
-      ),
-      ...prs.handlers,
-    )
+  it("shows the backend's reason for refusing a cron under the field, and keeps what was typed", async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }), {
+      answerCron: (_automation, cron) => (cron.startsWith("61") ? { refuse: "bad minute" } : undefined),
+    })
+    server.use(...ticket.handlers)
     renderDetail(7)
-  }
 
-  it("says diff explanations are paused on a PR that has an interval while the ticket has them off", async () => {
-    renderWithPullRequests({ ...ALL_ON, explain_diff: false })
+    const row = await scheduleRow("Diff explanations")
+    const field = within(row).getByRole("textbox", { name: "Cron schedule for Diff explanations" })
+    await user.clear(field)
+    await user.type(field, "61 * * * *{Enter}")
 
-    const list = await screen.findByRole("list", { name: /^pull requests$/i })
-    const [withInterval, withoutInterval] = within(list).getAllByRole("listitem")
-    expect(withInterval).toHaveTextContent("Paused: diff explanations are off for this ticket.")
-    // The interval stays editable, so switching the automation back on picks it up as it was.
-    expect(within(withInterval!).getByLabelText("Explain-diff interval (minutes)")).toBeEnabled()
-    expect(withoutInterval).not.toHaveTextContent(/paused/i)
+    const alert = await within(row).findByRole("alert")
+    expect(alert).toHaveTextContent(/^bad minute$/)
+    expect(field).toHaveAttribute("aria-invalid", "true")
+    expect(field.getAttribute("aria-describedby")?.split(" ")).toContain(alert.id)
+    expect(field).toHaveValue("61 * * * *")
+    // Nothing was saved, so the typed text still differs from the schedule and can be retried.
+    expect(
+      within(row).getByRole("button", { name: "Save cron schedule for Diff explanations" }),
+    ).toBeEnabled()
+    expect(ticket.current().automations.explain_diff.cron).toBe("0 * * * *")
+
+    // Fixed and saved again, the reason goes.
+    await user.clear(field)
+    await user.type(field, "30 * * * *{Enter}")
+    await waitFor(() => expect(within(row).queryByRole("alert")).toBeNull())
+    expect(field).not.toHaveAttribute("aria-invalid")
+    expect(ticket.current().automations.explain_diff.cron).toBe("30 * * * *")
   })
 
-  it("says nothing is paused while the ticket has diff explanations on", async () => {
-    renderWithPullRequests(ALL_ON)
+  it("re-reads the ticket a moment after the soonest next run passes, so the list moves on", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(NOW)
+    // What the backend would answer, as the clock passes 5 PM.
+    let triageRuns = [TODAY_5PM, TODAY_6PM, TOMORROW_9AM]
+    const ticket = statefulTicketDetail(
+      makeTicketDetail({
+        id: 7,
+        title: "Fix login",
+        automations: makeAutomations({ pr_triage: { enabled: true }, explain_diff: { enabled: true } }),
+      }),
+      {
+        nextRuns: (automation) =>
+          automation === "pr_triage"
+            ? triageRuns
+            : ["2026-12-02T00:00:00Z", "2026-12-02T01:00:00Z", "2026-12-02T02:00:00Z"],
+      },
+    )
+    server.use(...ticket.handlers)
+    renderDetail(7)
 
-    const list = await screen.findByRole("list", { name: /^pull requests$/i })
-    expect(list).not.toHaveTextContent(/paused/i)
+    const row = await scheduleRow("PR comment triage")
+    expect(nextRunLines(row)[0]).toBe("Next run at 5:00 PM EST")
+    expect(ticket.detailReads()).toBe(1)
+
+    // Up to 5 PM the list is still true, so nothing is asked.
+    await act(() => vi.advanceTimersByTimeAsync(18 * 60 * 1000 - 1000))
+    expect(ticket.detailReads()).toBe(1)
+
+    triageRuns = [TODAY_6PM, TOMORROW_9AM, "2026-12-02T15:00:00Z"]
+    await act(() => vi.advanceTimersByTimeAsync(4000))
+
+    await waitFor(() => expect(nextRunLines(row)[0]).toBe("Next run at 6:00 PM EST"))
+    expect(ticket.detailReads()).toBe(2)
+    expect(nextRunLines(row)).toEqual([
+      "Next run at 6:00 PM EST",
+      "Next run at Dec 2, 9:00 AM EST",
+      "Next run at Dec 2, 10:00 AM EST",
+    ])
+  })
+
+  it("waits for nothing when every schedule is off", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(NOW)
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    await scheduleRow("PR comment triage")
+    await act(() => vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000))
+    expect(ticket.detailReads()).toBe(1)
+  })
+
+  it("stops waiting for the next run once the section is gone", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(NOW)
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const ticket = statefulTicketDetail(
+      makeTicketDetail({
+        id: 7,
+        title: "Fix login",
+        automations: makeAutomations({ pr_triage: { enabled: true } }),
+      }),
+      { nextRuns: () => [TODAY_5PM, TODAY_6PM, TOMORROW_9AM] },
+    )
+    server.use(...ticket.handlers)
+    // The ticket query stays in use after the section goes, so a timer left behind would still
+    // be able to make it refetch: only clearing the timer keeps the count at one.
+    function Harness() {
+      const { data } = useTicket(7)
+      const [shown, setShown] = useState(true)
+      return (
+        <>
+          <button type="button" onClick={() => setShown(false)}>
+            Hide
+          </button>
+          {shown && data !== undefined && <TicketAutomations ticket={data} />}
+        </>
+      )
+    }
+    renderWithProviders(<Harness />)
+
+    await scheduleRow("PR comment triage")
+    await user.click(screen.getByRole("button", { name: "Hide" }))
+    expect(screen.queryByRole("region", { name: "Automations" })).toBeNull()
+
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000))
+    expect(ticket.detailReads()).toBe(1)
   })
 })
 
 // Run-now convention: each automation's row (a listitem in the "Automations" region) has a
 // button named "Run {label} now" reading "Run now". Pressing it POSTs
-// /api/tickets/{id}/automations/{automation}/run with no body — whether or not the box is ticked
-// — and the answer (the ticket, with the run in flight) makes the button read "Running…" and
+// /api/tickets/{id}/automations/{automation}/run with no body — whether or not a schedule is on,
+// and for the brief, which has none — and the answer (the ticket, with the run in flight) makes the button read "Running…" and
 // disabled. The ticket is polled while a run is in flight; when it ends the row says "Last run
 // {when} · {summary}", and anything that went wrong (`problems`, or `error` for a run that
 // failed) is shown as an alert in that row. A refused run shows the backend's `detail` there too.
@@ -1350,9 +1485,10 @@ describe("TicketDetailPage run automation now", () => {
     vi.useRealTimers()
   })
 
+  // Found by its Run now button, which every row has; the brief has no checkbox to go by.
   async function automationRow(label: string) {
     const section = await screen.findByRole("region", { name: "Automations" })
-    return within(section).getByRole("checkbox", { name: label }).closest("li")!
+    return within(section).getByRole("button", { name: `Run ${label} now` }).closest("li")!
   }
 
   it("offers a Run now button for every automation, and none has run yet", async () => {
@@ -1369,16 +1505,10 @@ describe("TicketDetailPage run automation now", () => {
     expect(within(section).queryByRole("link", { name: /latest explanation/i })).toBeNull()
   })
 
-  it("runs an automation that is switched off, reads Running, then says how it ended", async () => {
+  it("runs the brief, which has no schedule, reads Running, then says how it ended", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    const ticket = statefulTicketDetail(
-      makeTicketDetail({
-        id: 7,
-        title: "Fix login",
-        automations: { ticket_brief: false, pr_triage: true, explain_diff: true },
-      }),
-    )
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
     renderDetail(7)
 
@@ -1393,9 +1523,8 @@ describe("TicketDetailPage run automation now", () => {
       "Running…",
     )
     expect(ticket.runRequests).toEqual(["ticket_brief"])
-    // Only the row that was pressed is running, and its box is still unticked.
+    // Only the row that was pressed is running.
     expect(screen.getByRole("button", { name: "Run PR comment triage now" })).toBeEnabled()
-    expect(within(row).getByRole("checkbox", { name: "Ticket brief" })).not.toBeChecked()
 
     // The worker finishes on its own; the ticket is polled, so the next poll shows it.
     ticket.finishRun(

@@ -5,16 +5,23 @@ import { alertsListQueryKey, alertsSummaryQueryKey } from "@/api/hooks/alerts"
 import { pullRequestsQueryKey } from "@/api/hooks/pull-requests"
 import {
   hasAutomationRunInFlight,
+  ticketDetailQueryKey,
   ticketsListQueryKey,
   ticketsSummaryQueryKey,
   useRunTicketAutomation,
   useSetTicketAutomations,
   type TicketDetail,
 } from "@/api/hooks/tickets"
-import { AutomationCheckboxes } from "@/components/tickets/AutomationCheckboxes"
+import { CronField, NextRuns } from "@/components/automations/ScheduleFields"
+import { AutomationCheckbox } from "@/components/tickets/AutomationCheckboxes"
 import { LastRun, RelativeTime, RunSessions } from "@/components/tickets/RunStatus"
 import { Button } from "@/components/ui/button"
-import { AUTOMATIONS, type Automation } from "@/lib/automations"
+import {
+  AUTOMATIONS,
+  SCHEDULED_AUTOMATION_KEYS,
+  type Automation,
+  type ScheduledAutomation,
+} from "@/lib/automations"
 
 /**
  * The newest explanation of any of the ticket's pull requests: a button that opens it, when
@@ -53,8 +60,8 @@ function LatestExplanation({ ticket }: { ticket: TicketDetail }) {
 }
 
 /**
- * Runs one automation on this ticket now. It works whether or not the box beside it is
- * ticked: the box is what the cron does unasked, and pressing this is asking.
+ * Runs one automation on this ticket now. It works whether or not the automation's schedule
+ * is on: the schedule is what the clock does unasked, and pressing this is asking.
  */
 function RunControls({ ticket, automation }: { ticket: TicketDetail; automation: Automation }) {
   const runAutomation = useRunTicketAutomation(ticket.id)
@@ -114,9 +121,100 @@ function useRefreshWhenRunsEnd(ticket: TicketDetail) {
   }, [inFlight, queryClient])
 }
 
-export function TicketAutomations({ ticket }: { ticket: TicketDetail }) {
+/**
+ * One automation with a schedule: the checkbox that turns it on or off, its cron expression,
+ * when it runs next, and Run now. Both kinds of change go through one mutation, and the box
+ * and Save wait while it is in flight, so two saves never race over which answer the page
+ * shows last. What a failed save was about (`variables`) decides whether its reason belongs
+ * under the checkbox or under the field.
+ */
+function ScheduleRow({ ticket, automation }: { ticket: TicketDetail; automation: ScheduledAutomation }) {
+  const schedule = ticket.automations[automation]
   const setAutomations = useSetTicketAutomations(ticket.id)
+  const failed = setAutomations.isError ? setAutomations.error.message : undefined
+  const failedOnCron = setAutomations.variables?.[automation]?.cron != null
+
+  return (
+    <AutomationCheckbox
+      automation={automation}
+      checked={schedule.enabled}
+      disabled={setAutomations.isPending}
+      onChange={(enabled) => setAutomations.mutate({ [automation]: { enabled } })}
+    >
+      {failed !== undefined && !failedOnCron && (
+        <span role="alert" className="text-destructive">
+          Could not turn {AUTOMATIONS[automation].label} {schedule.enabled ? "off" : "on"}: {failed}
+        </span>
+      )}
+      <CronField
+        label={AUTOMATIONS[automation].label}
+        saved={schedule.cron}
+        saving={setAutomations.isPending}
+        error={failedOnCron ? failed : undefined}
+        onSave={(cron, onSaved) =>
+          setAutomations.mutate({ [automation]: { cron } }, { onSuccess: onSaved })
+        }
+      />
+      <NextRuns
+        label={AUTOMATIONS[automation].label}
+        enabled={schedule.enabled}
+        nextRuns={schedule.next_runs}
+      />
+      <RunControls ticket={ticket} automation={automation} />
+    </AutomationCheckbox>
+  )
+}
+
+/** A brief has no schedule, so its row is only its name, what it does, and Run now. */
+function BriefRow({ ticket }: { ticket: TicketDetail }) {
+  return (
+    // Indented by a checkbox's width and gap, so the three names line up.
+    <div className="flex flex-col pl-6 text-sm">
+      <span className="font-medium">{AUTOMATIONS.ticket_brief.label}</span>
+      <span className="text-muted-foreground">{AUTOMATIONS.ticket_brief.description}</span>
+      <RunControls ticket={ticket} automation="ticket_brief" />
+    </div>
+  )
+}
+
+/** How long after a schedule's next run the ticket is re-read, so the run is safely past. */
+const NEXT_RUN_REFETCH_DELAY_MS = 2000
+
+/** The longest delay `setTimeout` honours; a longer one fires at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
+
+/**
+ * `next_runs` is worked out by the backend when the ticket is read, so it goes stale as soon
+ * as the clock passes the first of them: the list would go on promising a run that has
+ * happened. So the ticket is re-read a moment after the soonest next run of either schedule,
+ * which hands back the list worked out from then. Keyed on that instant, so a new answer
+ * replaces the timer and an unchanged one keeps it.
+ */
+function useRefetchWhenNextRunPasses(ticket: TicketDetail) {
+  const queryClient = useQueryClient()
+  const soonest = Math.min(
+    ...SCHEDULED_AUTOMATION_KEYS.flatMap((key) => ticket.automations[key].next_runs.slice(0, 1))
+      .map((iso) => Date.parse(iso))
+      .filter((time) => !Number.isNaN(time)),
+  )
+
+  useEffect(() => {
+    // Infinity when no schedule is on: nothing will go stale.
+    if (!Number.isFinite(soonest)) return
+    const delay = Math.min(
+      Math.max(soonest - Date.now(), 0) + NEXT_RUN_REFETCH_DELAY_MS,
+      MAX_TIMEOUT_MS,
+    )
+    const timer = setTimeout(() => {
+      void queryClient.invalidateQueries({ queryKey: ticketDetailQueryKey(ticket.id) })
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [soonest, ticket.id, queryClient])
+}
+
+export function TicketAutomations({ ticket }: { ticket: TicketDetail }) {
   useRefreshWhenRunsEnd(ticket)
+  useRefetchWhenNextRunPasses(ticket)
 
   return (
     <section aria-labelledby="automations-heading" className="flex flex-col gap-2">
@@ -124,20 +222,19 @@ export function TicketAutomations({ ticket }: { ticket: TicketDetail }) {
         Automations
       </h2>
       <p className="text-sm text-muted-foreground">
-        What the cron does to this ticket on its own. Uncheck one to exclude this ticket from it;
-        Run now does it once, right away, ticked or not.
+        Triage and diff explanations can run on a schedule. Each schedule is off until you turn
+        it on. Run now does the job once, right away, whether or not its schedule is on.
       </p>
-      <AutomationCheckboxes
-        value={ticket.automations}
-        disabled={setAutomations.isPending}
-        onChange={(key, checked) => setAutomations.mutate({ [key]: checked })}
-        renderExtra={(key) => <RunControls ticket={ticket} automation={key} />}
-      />
-      {setAutomations.isError && (
-        <p role="alert" className="text-sm text-destructive">
-          Could not change automations.
-        </p>
-      )}
+      <ul className="flex flex-col gap-3">
+        <li>
+          <BriefRow ticket={ticket} />
+        </li>
+        {SCHEDULED_AUTOMATION_KEYS.map((key) => (
+          <li key={key}>
+            <ScheduleRow ticket={ticket} automation={key} />
+          </li>
+        ))}
+      </ul>
     </section>
   )
 }

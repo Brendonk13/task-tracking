@@ -1,94 +1,81 @@
+"""Diff explanations on a ticket's schedule: what a due schedule does, and what it leaves.
+
+Every test hangs the captured PR 10172 on a hand-raised CON-2386 ticket, turns the
+ticket's explain-diff schedule on at 4:57 PM Eastern (``NOW``), and lets the tick at
+5:00 PM (``FIRST_SLOT``) do the work, as the system cron line and its worker would. The
+default schedule is hourly, so the next slot after that is 6:00 PM (``NEXT_HOUR``).
+Commit ranges, which ride on the same tick, are in ``test_commit_ranges``; the
+on-demand button is in ``test_automations_on_demand``.
+"""
+
 import json
 import re
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from django.core.management import call_command
 from django.utils.dateparse import parse_datetime
-from freezegun import freeze_time
 
 from tracker import models
 from tracker.tests import fakes
-from tracker.tests.conftest import run_cron
 from tracker.tests.fakes import fixture_json
+from tracker.tests.test_automation_schedules import (
+    FIRST_SLOT,
+    next_run_at,
+    raise_ticket_for,
+    run_due,
+    scheduled,
+    switched_on,
+    tick,
+    ticked,
+)
+from tracker.tests.test_crons_prs import (
+    import_pull_requests,
+    listed_pr,
+    number_for,
+    serve_view,
+    views_of,
+)
+from tracker.tests.test_crons_triage import (
+    analysis_for,
+    answer_triage,
+    serve_pending_review,
+    triage_calls,
+)
 
 pytestmark = pytest.mark.django_db
 
 PR_REPO = "mosaic-avantos/avantos"
 EXPLAIN_SKILL = "/explain-diff-html"
 EXPLAINED_IDENTIFIER = "CON-2386"
-IMPORTED = "2026-09-21T11:45:00Z"
-START = "2026-09-21T12:00:00Z"
 NEW_HEAD = "f00dfacecafebeef0123456789abcdef01234567"
+NEXT_HOUR = "2026-12-01 23:00:03"
+"""Just after the hourly schedule's second slot, 6:00 PM Eastern."""
 
 
-def listed_pr(number: int) -> dict:
-    """The ``gh pr list`` capture's entry for one PR, as GitHub printed it."""
-    return next(pr for pr in fixture_json("gh/pr_list.json") if pr["number"] == number)
+def ticket_with_explain_on(client, cron_settings, fake_processes) -> tuple[int, dict]:
+    """A ticket for CON-2386, PR 10172 imported and linked, and its explanations turned on.
 
-
-def explained_number() -> int:
-    """The captured PR whose branch names the ticket these tests hang it on."""
-    return next(
-        pr["number"]
-        for pr in fixture_json("gh/pr_list.json")
-        if EXPLAINED_IDENTIFIER.lower() in pr["headRefName"].lower()
-    )
-
-
-def import_pull_requests(client, cron_settings, fake_processes) -> dict[int, dict]:
-    """Run one ordinary pass that only GitHub can answer, and return the PRs it imported.
-
-    Linear is left unconfigured, so the ticket step stands down with its own alert and
-    there is nothing to brief; the PRs arrive from the real ``gh pr list`` capture, and
-    their comment feeds are silent, so nothing is triaged either. What is left is the
-    rows the explain-diffs cron works on, exactly as an import writes them.
+    ``gh pr view`` answers every PR as still open at its imported head until a test
+    serves something else. Returns the ticket id and the PR as the API lists it.
     """
-    cron_settings.LINEAR_API_KEY = ""
-    fake_processes.on_fixture("gh", "pr", "list", name="gh/pr_list.json")
-    with freeze_time(IMPORTED):
-        run_cron(client)
-    return {pr["number"]: pr for pr in client.get("/pull-requests").json()}
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id = raise_ticket_for(client, EXPLAINED_IDENTIFIER)
+    pull_request = import_pull_requests(client, cron_settings, fake_processes)[number]
+    assert pull_request["ticket_id"] == ticket_id, pull_request
+    assert pull_request["explanation"] is None, pull_request
+    switched_on(client, ticket_id, "explain_diff")
+    return ticket_id, pull_request
 
 
-def serve_view(fake_processes, number: int, *, head: str | None = None, state: str = "OPEN"):
-    """Answer ``gh pr view <number>`` with the capture's PR, moved to ``head`` if given.
-
-    A push is a new head commit, so a moved PR is the same payload with a different
-    ``headRefOid`` and that commit appended to ``commits``; its committer date is later
-    than anything before it, the way a push's would be.
-    """
-    payload = dict(listed_pr(number))
-    payload["state"] = state
-    if head is not None:
-        payload["headRefOid"] = head
-        payload["commits"] = [
-            *payload["commits"],
-            {
-                **payload["commits"][-1],
-                "oid": head,
-                "committedDate": "2026-09-21T11:30:00Z",
-            },
-        ]
-    fake_processes.on("gh", "pr", "view", str(number), stdout=json.dumps(payload))
-
-
-def mark(client, pull_request_id: int, interval_minutes: int | None):
-    response = client.put(
-        f"/pull-requests/{pull_request_id}/explain-diff",
-        json={"interval_minutes": interval_minutes},
+def link(client, ticket_id: int, number: int) -> dict:
+    """Say by hand that the captured PR ``number`` is work on this ticket too."""
+    pull_request = next(pr for pr in client.get("/pull-requests").json() if pr["number"] == number)
+    linked = client.patch(
+        f"/pull-requests/{pull_request['id']}",
+        json={"ticket_id": ticket_id, "actor_session_id": "human"},
     )
-    assert response.status_code == 200, response.content
-    return response.json()
-
-
-def explain(client) -> dict:
-    """Run one explain-diffs run in-process and return its ``CronRun`` JSON."""
-    call_command("run_cron", "--kind", "explain_diffs")
-    runs = [run for run in client.get("/crons/runs").json() if run["kind"] == "explain_diffs"]
-    assert runs, "no explain-diffs run was recorded"
-    return max(runs, key=lambda run: run["id"])
+    assert linked.status_code == 200, linked.content
+    return linked.json()
 
 
 def asked_path(call: fakes.Call, cron_settings) -> Path:
@@ -135,76 +122,51 @@ def explanation_calls(fake_processes) -> list[fakes.Call]:
     return [call for call in fake_processes.calls_to("claude") if is_explanation(call.argv)]
 
 
-def views_of(fake_processes, number: int) -> list[fakes.Call]:
-    return [
-        call
-        for call in fake_processes.calls_to("gh")
-        if call.argv[1:4] == ["pr", "view", str(number)]
-    ]
+def explained_numbers(calls: list[fakes.Call]) -> set[int]:
+    return {int(re.search(r"PR #(\d+)", call.arg_after("-p")).group(1)) for call in calls}
 
 
-def test_marked_pr_whose_head_moved_is_explained_in_its_checkout_with_a_read_only_session(
+def test_a_due_schedule_explains_the_tickets_pr_in_its_checkout_with_a_read_only_session(
     client, cron_settings, fake_processes
 ):
-    """A marked PR with nothing explaining its head gets one explanation session.
+    """A ticket's PR with nothing explaining its head gets one explanation session.
 
-    The run first asks GitHub what the PR looks like now, because it runs between
-    passes and the row can be a quarter of an hour stale. What it then starts is a
-    managed session like any other: written before the process, in the checkout
-    configured for the PR's repo, linked to the PR's ticket, and named for its purpose.
-    The fake ``claude`` is asked what ``GET /sessions`` showed at the moment it started,
-    so the ordering is asserted rather than assumed.
+    The run first asks GitHub what the PR looks like now, because nothing else keeps the
+    row fresh between the imports a person asks for — and asks only about the due
+    ticket's PRs, not every PR it knows. What it then starts is a managed session like
+    any other: written before the process, in the checkout configured for the PR's
+    repo, linked to the ticket. The fake ``claude`` is asked what ``GET /sessions``
+    showed at the moment it started, so the ordering is asserted rather than assumed.
 
-    The argv is the other half. The prompt names the skill, the PR, its branch and the
-    head being explained, tells the run to fetch the branch rather than check it out,
-    and names one exact file under ``CRON_WORK_DIR/explanations/`` whose name starts
-    with today's date — the skill insists on that — then the repo and the number, and
-    ends in the session id. That directory is granted with ``--add-dir``; the schema
-    demands the path back; the deny list shuts every way of posting to GitHub or moving
-    the checkout. Afterwards the PR carries the explanation, naming the head it was run
-    against and the session that wrote it.
+    The argv is the other half: the skill, the PR, its branch and the head being
+    explained, fetch-don't-checkout, and one exact file under
+    ``CRON_WORK_DIR/explanations/`` named for the date, repo, number and session, granted
+    with ``--add-dir`` and demanded back by the schema; the deny list shuts every way of
+    posting to GitHub or moving the checkout. Afterwards the PR carries the explanation,
+    naming the head it was run against, and the schedule waits for 6:00 PM.
     """
-    number = explained_number()
-    raised = client.post(
-        "/tickets",
-        json={
-            "title": f"Hand-raised for {EXPLAINED_IDENTIFIER}",
-            "linear_url": f"https://linear.app/avantos/issue/{EXPLAINED_IDENTIFIER}/flaky",
-            "actor_session_id": "human",
-        },
-    )
-    assert raised.status_code == 201, raised.content
-    ticket_id = raised.json()["id"]
-
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    pull_request = prs[number]
-    assert pull_request["ticket_id"] == ticket_id, pull_request
-    assert pull_request["explanation"] is None, pull_request
-    mark(client, pull_request["id"], 15)
-    serve_view(fake_processes, number)
-
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     listed_when_started: dict[str, list[dict]] = {}
 
     def snapshot(call: fakes.Call) -> None:
         listed_when_started[call.arg_after("--session-id")] = client.get("/sessions").json()
 
     answer_explanations(fake_processes, cron_settings)
-    fake_processes.replies[-1].side_effect = (
-        lambda call, write=fake_processes.replies[-1].side_effect: (snapshot(call), write(call))
-    )
+    write = fake_processes.replies[-1].side_effect
+    fake_processes.replies[-1].side_effect = lambda call: (snapshot(call), write(call))
 
-    with freeze_time(START):
-        run = explain(client)
+    run = ticked(client, FIRST_SLOT)
 
     assert run["status"] == "finished", run
     assert run["summary"] == "1 explanation", run
     assert len(views_of(fake_processes, number)) == 1, fake_processes.argvs_to("gh")
+    for other in (pr["number"] for pr in fixture_json("gh/pr_list.json")):
+        if other != number:
+            assert views_of(fake_processes, other) == [], other
 
-    calls = explanation_calls(fake_processes)
-    assert len(calls) == 1, fake_processes.argvs_to("claude")
-    call = calls[0]
+    [call] = explanation_calls(fake_processes)
     session_id = call.arg_after("--session-id")
-
     [session] = [s for s in listed_when_started[session_id] if s["session_id"] == session_id]
     assert session["purpose"] == "diff_explanation"
     assert session["status"] == "running"
@@ -225,15 +187,12 @@ def test_marked_pr_whose_head_moved_is_explained_in_its_checkout_with_a_read_onl
     path = asked_path(call, cron_settings)
     assert path.parent == explanations_dir, path
     assert path.name == (
-        f"2026-09-21-explanation-{PR_REPO.replace('/', '-')}-pr{number}-{session_id}.html"
+        f"2026-12-01-explanation-{PR_REPO.replace('/', '-')}-pr{number}-{session_id}.html"
     ), path.name
-    # ``--add-dir`` is repeated once per directory, so every occurrence is read.
     granted = [call.argv[i + 1] for i, arg in enumerate(call.argv) if arg == "--add-dir"]
     assert str(explanations_dir) in granted and "/tmp" in granted, call.argv
-
     schema = json.loads(call.arg_after("--json-schema") or "")
     assert "html_path" in schema.get("required", []), schema
-
     allowed = call.values_after("--allowedTools")
     assert {"Read", "Write", "Bash(git fetch:*)", "Bash(git show:*)"} <= set(allowed), allowed
     denied = call.values_after("--disallowedTools")
@@ -254,6 +213,7 @@ def test_marked_pr_whose_head_moved_is_explained_in_its_checkout_with_a_read_onl
     finished = next(s for s in client.get("/sessions").json() if s["session_id"] == session_id)
     assert finished["status"] == "finished", finished
     assert finished["result_summary"] == "Explains the unskipped test.", finished
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
 
 
 def test_explanation_is_credited_to_the_head_read_before_the_run_not_after(
@@ -261,97 +221,52 @@ def test_explanation_is_credited_to_the_head_read_before_the_run_not_after(
 ):
     """A push that lands mid-run does not make the new head look explained.
 
-    An explanation takes minutes, and the fifteen-minute pass can import a new head in
-    the meantime. The session was pointed at the commit the run read before starting
-    it, so that is the commit the explanation describes; crediting it with whatever the
-    row says afterwards would mark code nobody explained as explained, and the next due
-    check would never look at it. The mid-run import is played by writing the new head
-    straight onto the row while the fake ``claude`` is "running".
+    An explanation takes minutes, and anything can write a new head onto the row in the
+    meantime — an import, a triage asking GitHub. The session was pointed at the commit
+    read before it started, so that is the commit it describes; crediting it with the
+    row's head afterwards would mark code nobody explained as explained, and the next
+    slot would pass it over for good.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 15)
-    serve_view(fake_processes, number)
+    _ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     answer_explanations(fake_processes, cron_settings)
     write = fake_processes.replies[-1].side_effect
 
     def pushed_mid_run(call: fakes.Call) -> None:
         write(call)
-        models.PullRequest.objects.filter(id=prs[number]["id"]).update(head_sha=NEW_HEAD)
+        models.PullRequest.objects.filter(id=pull_request["id"]).update(head_sha=NEW_HEAD)
 
     fake_processes.replies[-1].side_effect = pushed_mid_run
 
-    with freeze_time(START):
-        explain(client)
+    tick(client, FIRST_SLOT)
 
-    after = client.get(f"/pull-requests/{prs[number]['id']}").json()
+    after = client.get(f"/pull-requests/{pull_request['id']}").json()
     assert after["head_sha"] == NEW_HEAD, after
-    assert after["explanation"]["head_sha"] == listed_pr(number)["headRefOid"], after
+    assert after["explanation"]["head_sha"] == pull_request["head_sha"], after
 
 
-def test_only_marked_prs_are_asked_about_and_only_once_their_interval_has_run_out(
-    client, cron_settings, fake_processes
-):
-    """``pull_requests_due`` is the whole schedule: marked, open, and interval elapsed.
-
-    A PR nobody marked is never asked about — the interval is how a person asks. A
-    marked PR is due at once, then not again until its interval has run out since the
-    last check, and a check is a ``gh pr view``, so the calls at that boundary are the
-    schedule. The endpoint says the same thing from the outside: 204 while nothing is
-    due, 202 when something is.
-    """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    for other in prs:
-        serve_view(fake_processes, other)
-    answer_explanations(fake_processes, cron_settings)
-
-    with freeze_time(START) as clock:
-        explain(client)
-        assert len(views_of(fake_processes, number)) == 1
-
-        clock.tick(timedelta(minutes=5))
-        assert client.post("/crons/explain-diffs/run").status_code == 204
-        explain(client)
-        assert len(views_of(fake_processes, number)) == 1, "asked before the interval ran out"
-
-        clock.tick(timedelta(minutes=5))
-        explain(client)
-        assert len(views_of(fake_processes, number)) == 2
-
-    for other in prs:
-        if other != number:
-            assert views_of(fake_processes, other) == [], other
-
-
-def test_unchanged_head_starts_no_session_and_waits_out_the_interval_again(
+def test_an_unchanged_head_starts_no_session_and_the_schedule_still_advances(
     client, cron_settings, fake_processes
 ):
     """An explanation of the same commit is the same explanation, so none is started.
 
-    The cron runs every minute over the same marked PRs, and a session is expensive, so
-    "needs explaining" means "the head moved since the last explanation". The second
-    check finds the head the explanation already names and starts nothing — yet it is
-    still a check: the PR waits out its interval again, which the endpoint shows as 204
-    a minute later, instead of being asked about on every tick.
+    The schedule fires every hour over the same PRs, and a session is expensive, so
+    "needs explaining" means "the head moved since the last explanation" — the git sha
+    the explanation remembers. At 6:00 PM GitHub still reports the head explained at
+    5:00, so nothing starts, yet the ticket was looked at: it waits for 7:00 PM, and the
+    tick a minute later has nothing due.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     answer_explanations(fake_processes, cron_settings)
+    ticked(client, FIRST_SLOT)
 
-    with freeze_time(START) as clock:
-        explain(client)
-        clock.tick(timedelta(minutes=10))
-        second = explain(client)
-        assert len(views_of(fake_processes, number)) == 2
-        clock.tick(timedelta(minutes=1))
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+    second = ticked(client, NEXT_HOUR)
 
+    assert len(views_of(fake_processes, number)) == 2, "the second slot did not ask GitHub"
     assert len(explanation_calls(fake_processes)) == 1, fake_processes.argvs_to("claude")
     assert second["summary"] == "0 explanations", second
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-02T00:00:00+00:00"
+    assert tick(client, "2026-12-01 23:01:03").status_code == 204
 
 
 def test_a_push_since_the_last_explanation_is_explained_again_and_replaces_it(
@@ -359,29 +274,25 @@ def test_a_push_since_the_last_explanation_is_explained_again_and_replaces_it(
 ):
     """A new head is new work, and the PR keeps one explanation: the latest.
 
-    Before the second run the explanation is visibly stale — the PR's head is no longer
-    the one it names, which is what the ticket page marks as outdated. The second run
-    replaces it rather than adding a second one to choose between.
+    By 6:00 PM GitHub reports a new head, which the run writes onto the row along with
+    the push time, so the 5:00 explanation is visibly stale. The run explains the new
+    head and replaces the old explanation rather than adding a second to choose between.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
+    number = number_for(EXPLAINED_IDENTIFIER)
+    _ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     answer_explanations(fake_processes, cron_settings)
+    ticked(client, FIRST_SLOT)
+    first = client.get(f"/pull-requests/{pull_request['id']}").json()["explanation"]
 
-    with freeze_time(START) as clock:
-        explain(client)
-        first = client.get(f"/pull-requests/{prs[number]['id']}").json()["explanation"]
+    serve_view(fake_processes, number, head=NEW_HEAD)
+    run = ticked(client, NEXT_HOUR)
 
-        serve_view(fake_processes, number, head=NEW_HEAD)
-        clock.tick(timedelta(minutes=10))
-        explain(client)
-
-    after = client.get(f"/pull-requests/{prs[number]['id']}").json()
+    assert run["summary"] == "1 explanation", run
+    after = client.get(f"/pull-requests/{pull_request['id']}").json()
     assert after["head_sha"] == NEW_HEAD, after
     assert after["explanation"]["head_sha"] == NEW_HEAD, after
     assert after["explanation"]["session"]["session_id"] != first["session"]["session_id"]
-    assert parse_datetime(after["last_pushed_at"]) == parse_datetime("2026-09-21T11:30:00Z")
+    assert parse_datetime(after["last_pushed_at"]) == parse_datetime("2026-12-01T21:30:00Z")
     assert models.DiffExplanation.objects.count() == 1
 
 
@@ -390,136 +301,112 @@ def test_failed_explanation_raises_cron_error_leaves_the_old_one_and_is_retried(
 ):
     """A run that dies explains nothing, and the work stays owed.
 
-    The explanation already on the PR is still the last one that finished, so it is
-    left exactly as it was — same head, same session — and the failure is reported the
-    way every dead managed run is: the session reads ``failed`` and one ``cron_error``
-    names the PR and carries the session. Because the stored head still differs from the
-    PR's, the next time the PR falls due it is tried again with a fresh session.
+    The explanation already on the PR is still the last one that finished, so it is left
+    exactly as it was, and the failure is reported the way every dead managed run is:
+    the session reads ``failed`` and one ``cron_error`` names the PR and carries the
+    session. The stored head still differs from the PR's, so the next slot tries again
+    with a fresh session.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
+    number = number_for(EXPLAINED_IDENTIFIER)
+    _ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     answer_explanations(fake_processes, cron_settings)
+    ticked(client, FIRST_SLOT)
+    before = client.get(f"/pull-requests/{pull_request['id']}").json()["explanation"]
 
-    with freeze_time(START) as clock:
-        explain(client)
-        before = client.get(f"/pull-requests/{prs[number]['id']}").json()["explanation"]
+    serve_view(fake_processes, number, head=NEW_HEAD)
+    fake_processes.replies.append(
+        fakes.Reply(match=is_explanation, returncode=1, stderr="credit balance too low")
+    )
+    ticked(client, NEXT_HOUR)
 
-        serve_view(fake_processes, number, head=NEW_HEAD)
-        fake_processes.replies.append(
-            fakes.Reply(match=is_explanation, returncode=1, stderr="credit balance too low")
-        )
-        clock.tick(timedelta(minutes=10))
-        explain(client)
+    assert client.get(f"/pull-requests/{pull_request['id']}").json()["explanation"] == before
+    failed = explanation_calls(fake_processes)[-1].arg_after("--session-id")
+    session = next(s for s in client.get("/sessions").json() if s["session_id"] == failed)
+    assert session["status"] == "failed", session
+    [alert] = [a for a in client.get("/alerts").json() if a["session"]]
+    assert alert["kind"] == "cron_error", alert
+    assert alert["session"]["session_id"] == failed
+    assert alert["pull_request"]["id"] == pull_request["id"]
+    assert f"Explanation of PR #{number} failed" in alert["message"], alert
+    assert "credit balance too low" in alert["message"], alert
 
-        after = client.get(f"/pull-requests/{prs[number]['id']}").json()
-        assert after["explanation"] == before, after
-
-        failed = explanation_calls(fake_processes)[-1].arg_after("--session-id")
-        session = next(s for s in client.get("/sessions").json() if s["session_id"] == failed)
-        assert session["status"] == "failed", session
-
-        alerts = [
-            alert
-            for alert in client.get("/alerts").json()
-            if alert["kind"] == "cron_error" and alert["session"]
-        ]
-        assert len(alerts) == 1, alerts
-        assert alerts[0]["session"]["session_id"] == failed
-        assert alerts[0]["pull_request"]["id"] == prs[number]["id"]
-        assert f"Explanation of PR #{number} failed" in alerts[0]["message"], alerts[0]
-        assert "credit balance too low" in alerts[0]["message"], alerts[0]
-
-        fake_processes.replies.pop()
-        clock.tick(timedelta(minutes=10))
-        explain(client)
+    fake_processes.replies.pop()
+    ticked(client, "2026-12-02 00:00:03")
 
     calls = explanation_calls(fake_processes)
     assert len(calls) == 3, fake_processes.argvs_to("claude")
     assert calls[2].arg_after("--session-id") != failed
-    final = client.get(f"/pull-requests/{prs[number]['id']}").json()
+    final = client.get(f"/pull-requests/{pull_request['id']}").json()
     assert final["explanation"]["head_sha"] == NEW_HEAD, final
 
 
-def test_at_most_cron_max_sessions_per_run_explanations_and_the_rest_wait_their_turn(
+def test_a_ticket_the_allowance_ran_out_on_stays_due_and_the_next_minute_finishes_it(
     client, cron_settings, fake_processes
 ):
-    """One run, one allowance; a PR that does not fit is not even asked about.
+    """One run, one allowance; a ticket it could not finish is not given its turn.
 
-    Two marked PRs both need explaining and the run may start one session. The first
-    run explains one, and the other is left unchecked — so it is still due, and the
-    next minute's run takes it rather than the one just explained.
+    The ticket has two open PRs needing an explanation and a run may start one session.
+    The 5:00 run explains one, and the schedule is left due rather than made to wait an
+    hour with a PR unlooked-at. So the tick at 5:01 starts a run, which explains the
+    other — the first is passed over, its head now explained — and only then moves the
+    schedule to 6:00.
     """
     cron_settings.CRON_MAX_SESSIONS_PER_RUN = 1
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    marked = sorted(prs)[:2]
-    for number in marked:
-        mark(client, prs[number]["id"], 10)
-        serve_view(fake_processes, number)
+    number, other = number_for(EXPLAINED_IDENTIFIER), number_for("CON-2223")
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    link(client, ticket_id, other)
     answer_explanations(fake_processes, cron_settings)
 
-    with freeze_time(START) as clock:
-        explain(client)
-        first = explanation_calls(fake_processes)
-        assert len(first) == 1, fake_processes.argvs_to("claude")
-        asked = [number for number in marked if views_of(fake_processes, number)]
-        assert len(asked) == 1, fake_processes.argvs_to("gh")
+    ticked(client, FIRST_SLOT)
 
-        clock.tick(timedelta(minutes=1))
-        explain(client)
+    assert len(explanation_calls(fake_processes)) == 1, fake_processes.argvs_to("claude")
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T22:00:00+00:00"
+
+    ticked(client, "2026-12-01 22:01:03")
 
     calls = explanation_calls(fake_processes)
     assert len(calls) == 2, fake_processes.argvs_to("claude")
-    explained = {
-        int(re.search(r"PR #(\d+)", call.arg_after("-p")).group(1)) for call in calls
-    }
-    assert explained == set(marked), explained
+    assert explained_numbers(calls) == {number, other}
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
 
 
-def test_pr_merged_since_the_last_pass_is_not_explained_and_drops_out(
+def test_a_pr_github_now_says_is_merged_is_not_explained_and_its_row_updated(
     client, cron_settings, fake_processes
 ):
     """A merged or closed PR's diff is final, so nothing is started for it.
 
-    The run learns it from GitHub rather than from the row, which still says ``open``
-    until the next pass; the answer is written onto the row, and a PR that is not open
-    is no longer due at all.
+    The run learns it from GitHub rather than from the row, which still says ``open``;
+    the answer is written onto the row, and the schedule had its turn.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 1)
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     serve_view(fake_processes, number, state="MERGED")
     answer_explanations(fake_processes, cron_settings)
 
-    with freeze_time(START) as clock:
-        explain(client)
-        clock.tick(timedelta(minutes=5))
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+    ticked(client, FIRST_SLOT)
 
     assert explanation_calls(fake_processes) == []
-    assert client.get(f"/pull-requests/{prs[number]['id']}").json()["state"] == "merged"
+    assert client.get(f"/pull-requests/{pull_request['id']}").json()["state"] == "merged"
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
 
 
-def test_pr_in_a_repo_with_no_checkout_is_passed_over_without_asking_github(
+def test_a_pr_in_a_repo_with_no_checkout_is_alerted_without_asking_github(
     client, cron_settings, fake_processes, tmp_path
 ):
     """There is no safe default checkout, so a PR without one is not explained.
 
-    It is alerted and marked checked, so it waits out its interval instead of starting an
-    empty run on every minute's trigger.
+    A person turned the schedule on and is owed the reason, so the PR is alerted with
+    the setting to fix. The ticket was looked at, so the schedule waits for 6:00 PM
+    instead of starting an empty run, and the same alert, every minute.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     answer_explanations(fake_processes, cron_settings)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     cron_settings.REPO_DIRS = {"someone/else": str(elsewhere)}
 
-    with freeze_time(START):
-        run = explain(client)
+    run = ticked(client, FIRST_SLOT)
 
     assert run["status"] == "finished", run
     assert views_of(fake_processes, number) == []
@@ -527,75 +414,63 @@ def test_pr_in_a_repo_with_no_checkout_is_passed_over_without_asking_github(
     [alert] = [a for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
     assert alert["pull_request"]["number"] == number, alert
     assert "REPO_DIRS" in alert["message"], alert
-    with freeze_time(START):
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+    assert tick(client, "2026-12-01 22:01:03").status_code == 204
 
 
 def test_one_pr_github_cannot_describe_does_not_cost_the_others_their_turn(
     client, cron_settings, fake_processes
 ):
-    """A ``gh`` failure is caught per PR, alerted, and the next PR still runs.
+    """A ``gh`` failure is caught per PR, alerted, and the ticket's next PR still runs.
 
     The alert quotes ``gh`` and names the PR, because a human has to find out which one
-    is broken; the PR is marked checked, so it waits out its interval instead of raising
-    the same alert every minute.
+    is broken. Every PR was looked at, so the schedule moves on to its next slot rather
+    than raising the same alert every minute.
     """
     cron_settings.CRON_MAX_SESSIONS_PER_RUN = 10
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    broken, working = sorted(prs)[:2]
-    for number in (broken, working):
-        mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, working)
+    working, broken = number_for(EXPLAINED_IDENTIFIER), number_for("CON-2223")
+    ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    link(client, ticket_id, broken)
     fake_processes.on(
         "gh", "pr", "view", str(broken), returncode=1, stderr="Could not resolve to a PR"
     )
     answer_explanations(fake_processes, cron_settings)
 
-    with freeze_time(START):
-        run = explain(client)
+    run = ticked(client, FIRST_SLOT)
 
     assert run["status"] == "finished", run
-    assert len(explanation_calls(fake_processes)) == 1
-    assert client.get(f"/pull-requests/{prs[working]['id']}").json()["explanation"]
-    alerts = [
-        alert
-        for alert in client.get("/alerts").json()
-        if alert["kind"] == "cron_error" and alert["pull_request"]
-    ]
-    assert len(alerts) == 1, alerts
-    assert alerts[0]["pull_request"]["number"] == broken
-    assert "Could not resolve to a PR" in alerts[0]["message"], alerts[0]
+    assert explained_numbers(explanation_calls(fake_processes)) == {working}
+    assert client.get(f"/pull-requests/{pull_request['id']}").json()["explanation"]
+    [alert] = [a for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
+    assert alert["pull_request"]["number"] == broken, alert
+    assert "Could not resolve to a PR" in alert["message"], alert
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
 
 
 @pytest.mark.parametrize(
-    ("report_path", "write_file", "stored"),
+    ("write_file", "stored"),
     [
-        pytest.param(False, True, True, id="silent_run_found_at_the_asked_path"),
-        pytest.param(False, False, False, id="silent_run_left_nothing"),
+        pytest.param(True, True, id="silent_run_found_at_the_asked_path"),
+        pytest.param(False, False, id="silent_run_left_nothing"),
     ],
 )
 def test_explanation_path_falls_back_to_the_asked_file_only_when_it_exists(
-    client, cron_settings, fake_processes, report_path, write_file, stored
+    client, cron_settings, fake_processes, write_file, stored
 ):
     """A run that does not say where it wrote is looked for where it was told to write.
 
     The file is the point of the run, so losing it because the model went quiet would be
     the tracker's fault. But a pointer to nothing would put a link on the PR that 404s,
     so a quiet run that left no file stores nothing — and, since its head is still
-    unexplained, the next due check tries again.
+    unexplained, the next slot tries again.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
-    answer_explanations(fake_processes, cron_settings, report_path=report_path)
+    _ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    answer_explanations(fake_processes, cron_settings, report_path=False)
     if not write_file:
         fake_processes.replies[-1].side_effect = None
 
-    with freeze_time(START):
-        explain(client)
+    ticked(client, FIRST_SLOT)
 
-    explanation = client.get(f"/pull-requests/{prs[number]['id']}").json()["explanation"]
+    explanation = client.get(f"/pull-requests/{pull_request['id']}").json()["explanation"]
     assert (explanation is not None) == stored, explanation
     [call] = explanation_calls(fake_processes)
     session = next(
@@ -605,20 +480,20 @@ def test_explanation_path_falls_back_to_the_asked_file_only_when_it_exists(
     assert session["status"] == "finished", session
 
 
-def test_checkout_that_is_not_there_names_only_the_explain_step(
+def test_a_checkout_that_is_not_there_names_only_the_explain_step_and_settles_the_schedule(
     client, cron_settings, fake_processes
 ):
-    """The ``REPO_DIRS`` alert of an explain-diffs run names that run's step, not the pass's.
+    """The ``REPO_DIRS`` alert of a scheduled run names that run's steps, and only once.
 
-    An explain-diffs run never briefs or triages, so an alert saying it skipped them
-    would send a human looking for a pass that never ran.
+    Only the explanation is due, so the alert says the explain step stood down and
+    nothing about briefs or triage, which this run was never going to do. Standing down
+    gives the due schedule its turn: left due, the next minute's tick would start the
+    same empty run and write the same alert, every minute until the config is fixed.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    mark(client, prs[number]["id"], 10)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
     cron_settings.REPO_DIRS = {PR_REPO: "/nonexistent/checkout"}
 
-    run = explain(client)
+    run = ticked(client, FIRST_SLOT)
 
     messages = [
         alert["message"]
@@ -628,55 +503,137 @@ def test_checkout_that_is_not_there_names_only_the_explain_step(
     assert len(messages) == 1, messages
     assert "explain pull request diffs" in messages[0], messages
     assert "brief" not in messages[0] and "triage" not in messages[0], messages
-    # Deferred, so the next minute's trigger does not repeat the same alert.
-    assert client.post("/crons/explain-diffs/run").status_code == 204
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+    assert tick(client, "2026-12-01 22:01:03").status_code == 204
 
 
-def test_explain_diff_interval_is_set_cleared_validated_and_rechecks_at_once(
+def test_a_due_explanation_with_claude_unset_stands_down_once_and_waits_for_its_next_slot(
     client, cron_settings, fake_processes
 ):
-    """``PUT /pull-requests/{id}/explain-diff`` is the switch, and a new setting counts now.
+    """A step that cannot start says so once per slot, not once per minute.
 
-    A whole number of minutes turns it on and ``null`` turns it off; zero, a negative
-    or a fraction is not an interval and is refused with 422, and a PR nobody has
-    heard of is a 404. It is a setting rather than a change to the work, so no actor is
-    asked for. Setting it forgets the last check, so a PR switched on — or whose
-    interval was just shortened — is due on the very next tick, which the endpoint
-    shows as 202 where it would otherwise have said 204.
+    ``CLAUDE_BIN`` is blank, so the explain step is skipped with one alert naming the
+    variable. The due schedule is given its turn all the same, so the tick at 5:01 has
+    nothing due and answers 204 rather than starting another empty run with another
+    copy of the alert.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    pull_request_id = prs[number]["id"]
-    assert prs[number]["explain_diff_interval_minutes"] is None
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    cron_settings.CLAUDE_BIN = ""
 
-    assert mark(client, pull_request_id, 15)["explain_diff_interval_minutes"] == 15
-    assert client.get(f"/pull-requests/{pull_request_id}").json()[
-        "explain_diff_interval_minutes"
-    ] == 15
+    run = ticked(client, FIRST_SLOT)
 
-    for bad in (0, -3, 1.5, "soon"):
-        response = client.put(
-            f"/pull-requests/{pull_request_id}/explain-diff", json={"interval_minutes": bad}
-        )
-        assert response.status_code == 422, (bad, response.content)
-    assert client.put(f"/pull-requests/{pull_request_id}/explain-diff", json={}).status_code == 422
-    assert client.put(
-        "/pull-requests/9999/explain-diff", json={"interval_minutes": 5}
-    ).status_code == 404
-    assert client.get(f"/pull-requests/{pull_request_id}").json()[
-        "explain_diff_interval_minutes"
-    ] == 15
+    assert run["summary"] == "", run
+    alerts = [a["message"] for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
+    assert alerts == ["Skipped explain pull request diffs: set CLAUDE_BIN."], alerts
+    assert explanation_calls(fake_processes) == []
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+    assert tick(client, "2026-12-01 22:01:03").status_code == 204
 
-    serve_view(fake_processes, number)
+
+def test_a_run_with_only_explanations_due_never_checks_or_alerts_triages_settings(
+    client, cron_settings, fake_processes
+):
+    """A step with nothing due is not part of the run, so its config is nobody's problem.
+
+    ``GITHUB_USER`` is blank, which only triage needs. The hourly explanation falls due
+    on a ticket whose triage schedule is off, and the run explains it without a word
+    about triage: an alert that the triage step was skipped would send a person to fix
+    a setting for work nobody asked to have done.
+    """
+    _ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    cron_settings.GITHUB_USER = ""
     answer_explanations(fake_processes, cron_settings)
-    with freeze_time(START) as clock:
-        explain(client)
-        clock.tick(timedelta(minutes=1))
-        assert client.post("/crons/explain-diffs/run").status_code == 204
-        mark(client, pull_request_id, 15)
-        assert client.post("/crons/explain-diffs/run").status_code == 202
 
-    assert mark(client, pull_request_id, None)["explain_diff_interval_minutes"] is None
+    run = ticked(client, FIRST_SLOT)
+
+    assert run["summary"] == "1 explanation", run
+    assert [a for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]] == []
+
+
+def test_a_ticket_whose_explain_schedule_is_off_is_never_looked_at(
+    client, cron_settings, fake_processes
+):
+    """Off means the clock passes the ticket over: nothing is asked, started or recorded.
+
+    The tick answers 204 — there is no work, so no run row — and a scheduled run forced
+    by hand neither asks GitHub about the PR nor starts a session. Turned back on, the
+    ticket is due at its next slot.
+    """
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    scheduled(client, ticket_id, explain_diff={"enabled": False})
+    answer_explanations(fake_processes, cron_settings)
+
+    assert tick(client, FIRST_SLOT).status_code == 204
+    run_due(client, "2026-12-01 22:00:30")
+
+    assert views_of(fake_processes, number) == []
+    assert explanation_calls(fake_processes) == []
+
+    switched_on(client, ticket_id, "explain_diff", at="2026-12-01 22:30:00")
+    run = ticked(client, NEXT_HOUR)
+
+    assert run["summary"] == "1 explanation", run
+
+
+def test_a_ticket_a_person_is_having_explained_by_hand_is_passed_over_but_given_its_turn(
+    client, cron_settings, fake_processes
+):
+    """The clock gives way to a button somebody pressed and is waiting on.
+
+    Two sessions over the same commit would pay twice for one explanation, so while an
+    on-demand explanation of this ticket is in flight the scheduled run leaves its PRs
+    alone — and still moves the schedule on, or it would be due, and skipped, every
+    minute until the button's run ends.
+    """
+    number = number_for(EXPLAINED_IDENTIFIER)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    answer_explanations(fake_processes, cron_settings)
+    pressed = client.post(f"/tickets/{ticket_id}/automations/explain_diff/run")
+    assert pressed.status_code == 202, pressed.content
+
+    run = ticked(client, FIRST_SLOT)
+
+    assert run["summary"] == "0 explanations", run
+    assert views_of(fake_processes, number) == []
+    assert explanation_calls(fake_processes) == []
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+
+
+def test_explanations_falling_due_with_triage_go_first_and_share_one_allowance(
+    client, cron_settings, fake_processes
+):
+    """Every session a minute starts is paid for out of the one run's allowance.
+
+    Both of the ticket's schedules come due at 5:00 PM, and there is a head nobody
+    explained and a comment waiting: two sessions owed, one allowed. Explanations go
+    first — the step that also carries the commit ranges a person is watching — so the
+    5:00 run explains and leaves the triage, and its schedule, due. The tick at 5:01
+    then has only the triage to do, and does it; the explanation, already given its
+    turn, is not looked at again until 6:00.
+    """
+    cron_settings.CRON_MAX_SESSIONS_PER_RUN = 1
+    number = number_for(EXPLAINED_IDENTIFIER)
+    serve_pending_review(fake_processes, number)
+    ticket_id, _pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    switched_on(client, ticket_id, "pr_triage")
+    answer_triage(fake_processes, cron_settings, analysis_for(number))
+    answer_explanations(fake_processes, cron_settings)
+
+    first = ticked(client, FIRST_SLOT)
+
+    assert first["summary"] == "1 explanation, 0 triages", first
+    assert len(explanation_calls(fake_processes)) == 1
+    assert triage_calls(fake_processes) == []
+    assert next_run_at(ticket_id, "pr_triage") == "2026-12-01T22:00:00+00:00"
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+
+    second = ticked(client, "2026-12-01 22:01:03")
+
+    assert second["summary"] == "1 triage", second
+    assert len(explanation_calls(fake_processes)) == 1
+    assert len(triage_calls(fake_processes)) == 1
+    assert next_run_at(ticket_id, "pr_triage") == "2026-12-01T22:10:00+00:00"
 
 
 def test_explanation_endpoint_serves_the_html_and_is_404_when_there_is_nothing_to_serve(
@@ -691,24 +648,21 @@ def test_explanation_endpoint_serves_the_html_and_is_404_when_there_is_nothing_t
     outlived its file — ``CRON_WORK_DIR`` is an ordinary directory someone can tidy —
     are all nothing to serve, so all three are 404 rather than a 500 over a deleted file.
     """
-    number = explained_number()
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    unexplained = next(pr for n, pr in prs.items() if n != number)
-    mark(client, prs[number]["id"], 10)
-    serve_view(fake_processes, number)
+    _ticket_id, pull_request = ticket_with_explain_on(client, cron_settings, fake_processes)
+    unexplained = next(
+        pr for pr in client.get("/pull-requests").json() if pr["id"] != pull_request["id"]
+    )
     answer_explanations(fake_processes, cron_settings)
 
-    with freeze_time(START):
-        explain(client)
+    ticked(client, FIRST_SLOT)
 
-    # The listing nests the explanation and the session behind it, and stays one query.
     with django_assert_num_queries(1):
         listed = client.get("/pull-requests").json()
     assert sum(pr["explanation"] is not None for pr in listed) == 1, listed
 
     [call] = explanation_calls(fake_processes)
     path = asked_path(call, cron_settings)
-    served = client.get(f"/pull-requests/{prs[number]['id']}/explanation")
+    served = client.get(f"/pull-requests/{pull_request['id']}/explanation")
     assert served.status_code == 200, served.content
     assert "text/html" in served["Content-Type"], served["Content-Type"]
     assert served.content.decode() == path.read_text()
@@ -716,4 +670,4 @@ def test_explanation_endpoint_serves_the_html_and_is_404_when_there_is_nothing_t
     assert client.get(f"/pull-requests/{unexplained['id']}/explanation").status_code == 404
     assert client.get("/pull-requests/9999/explanation").status_code == 404
     path.unlink()
-    assert client.get(f"/pull-requests/{prs[number]['id']}/explanation").status_code == 404
+    assert client.get(f"/pull-requests/{pull_request['id']}/explanation").status_code == 404

@@ -267,7 +267,10 @@ def test_list_tickets_includes_status_and_needs_human_eyes_per_row(client):
         "linear_identifier": None,
         "linear_state_name": "",
         "linear_state_type": "",
-        "automations": {"ticket_brief": True, "pr_triage": True, "explain_diff": True},
+        "automations": {
+            "pr_triage": {"enabled": False, "cron": "*/10 * * * *", "next_runs": []},
+            "explain_diff": {"enabled": False, "cron": "0 * * * *", "next_runs": []},
+        },
         "parent_id": None,
         "created_at": detail_body["created_at"],
         "updated_at": detail_body["updated_at"],

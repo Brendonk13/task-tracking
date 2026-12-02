@@ -129,10 +129,17 @@ curl -s -X POST $API/tickets/$TID/needs-human-eyes -H 'Content-Type: application
 
 ## Crons
 
-The tracker also pulls work in on its own. One **cron run** is recorded as a `CronRun` row,
-and a run is one of two kinds: a `pass` over the outside world, every fifteen minutes, and
-an `explain_diffs` run, every minute, that keeps explanations of marked PRs current (see
-"Explaining PR diffs"). A pass does four steps, always in this order:
+The tracker also does work on its own. One **cron run** is recorded as a `CronRun` row.
+A run is one of four kinds:
+
+| Kind | What starts it | What it does |
+|---|---|---|
+| `scheduled` | `POST /api/crons/tick`. A system cron line calls it every minute (see "Scheduling it"). | The automations whose schedule on a ticket has fallen due (see "Scheduling automations per ticket"), and the commit ranges that wait to be explained. |
+| `import` | The "Import" button in the header, which calls `POST /api/crons/import`. No clock starts an import. | Imports Linear tickets, then pull requests. It starts no session. |
+| `on_demand` | A "Run now" button on one ticket, or the requirements or questions button. | One job on that one ticket (see "Running an automation on demand"). |
+| `rebase_prs` | The tick, when the global `rebase_prs` schedule falls due, or `POST /api/automations/rebase_prs/run`. | Rebases each open PR of `GITHUB_USER` onto the newest `main` (see "Rebasing open PRs onto main"). |
+
+An import does two steps, always in this order:
 
 1. **Import Linear tickets.** Open issues assigned to `LINEAR_ASSIGNEE_EMAIL` become
    tickets, with their identifier, priority, URL, project, labels, and Linear state
@@ -144,88 +151,154 @@ an `explain_diffs` run, every minute, that keeps explanations of marked PRs curr
    This is how a move from Backlog to Todo gets noticed. A ticket a human raised by hand
    and pasted the Linear URL into is adopted, not duplicated. Each new ticket raises a
    `new_ticket` alert.
-2. **Write briefs.** Every ticket in Todo (Linear state type `unstarted`) that has no
-   brief, and that was never handed to a brief session, gets one. First the cron looks in
-   `BRIEFS_DIR` for a brief that is already there (`*-<identifier>.html` with the `.md`
-   beside it, of any age). If it finds one, it records the newest pair as the ticket's
-   brief, starts no session, and spends none of the run's session budget. Otherwise it
-   starts a headless Claude Code session running `/ticket-brief`, opus, high effort. The
-   session row is written before the process starts, so it is visible on the sessions page
-   while it runs. The brief's `md_path` and `html_path` land on the ticket, and
-   `GET /api/tickets/{id}/brief` serves the HTML.
-3. **Import PRs.** Open pull requests by `GITHUB_USER` in `GITHUB_REPOS` are read with
+2. **Import PRs.** Open pull requests by `GITHUB_USER` in `GITHUB_REPOS` are read with
    `gh`, together with their three comment feeds. Each PR is linked to the ticket whose
    Linear identifier appears in its branch, title, or body, and that link writes a
    `field_change` entry on the ticket's timeline under the `cron` actor. A PR that matches
    no ticket raises one `pr_unlinked` alert and does not raise it again until somebody
    hides it. A PR that has left the open listing is asked about by name, so its `state`
    becomes `merged` or `closed` rather than staying a stale `open`.
-4. **Triage PR comments.** A PR with comments that are still waiting on you — not triaged,
-   not written by `GITHUB_USER`, and in a thread you did not answer last — gets a headless
-   `/github-pr-comment-triage` session in that repo's checkout. From its analysis the cron
-   writes one gate task, `Human review of PR comment triage for PR #N`, one task per
-   comment that needs a code change, and — when the triage drafted any replies — one task
-   carrying all of them. Every one of those tasks depends on the gate, so nothing is
-   startable until a human marks the gate done. The ticket goes to `blocked`, is flagged
-   `needs_human_eyes`, and a `pr_triaged` alert is raised. A triage that judged nothing is
-   an answer, not a failure: the comments are marked triaged, and the block, the flag and
-   the alert are not spent on a quiet PR.
+
+A scheduled run does only the steps that have work due. When both steps have work due,
+they run in this order:
+
+1. **Explain PR diffs**, when a commit range waits to be explained, or when the
+   `explain_diff` schedule of a ticket has fallen due (see "Explaining PR diffs"). This
+   step is first because a person asked for each commit range and waits for it.
+2. **Triage PR comments**, when the `pr_triage` schedule of a ticket has fallen due (see
+   "Triaging PR comments").
+
+A ticket brief has no schedule. Only "Run now" for `ticket_brief` writes a brief (see
+"Running an automation on demand").
 
 Steps are isolated from each other. A step whose configuration is incomplete is skipped
 and writes a `cron_error` alert naming the variables; a step that raises writes a
 `cron_error` alert quoting the error. Either way the following steps still run and the run
-still ends `finished`, with a `summary` like `2 tickets, 1 brief, 3 pull requests, 1
-triage` counting only the steps that actually ran.
+still ends `finished`. Its `summary` counts only the steps that actually ran, for example
+`2 tickets, 3 pull requests` for an import and `1 explanation, 1 triage` for a scheduled
+run.
 
-### Excluding a ticket from an automation
+A scheduled run checks the settings of a step only when that step has work due. For
+example, when only an explanation is due, a blank `GITHUB_USER` writes no alert, because
+the run has no triage to do. When a scheduled step cannot start (a blank setting, or a
+`REPO_DIRS` path that is not a directory), or when it raises, the due schedules of that
+step move to their next slot. So the alert repeats once per slot, not once per minute. The
+pending commit ranges are set to `failed`, with an error that points to the run's alerts.
+Ask for the range again when the configuration is fixed.
 
-Each ticket has one switch for each thing the cron does to it without being asked. All
-switches are on for a new ticket. Set one to off and the cron does not do that job for
-that ticket. The ticket page shows them as checkboxes under "Automations";
-`PATCH /api/tickets/{id}/automations` sets them.
+### Triaging PR comments
 
-| Switch | When it is off |
-|---|---|
-| `ticket_brief` | The brief step does not offer the ticket: it starts no `/ticket-brief` session and does not record a brief that is already in `BRIEFS_DIR`. |
-| `pr_triage` | The triage step does not start a session for the ticket's PRs. The import still stores their comments, and the comments stay pending. |
-| `explain_diff` | The explain-diffs run does not check the ticket's PRs, whatever interval they have. They do not count as due, so they do not start a run. The interval stays as you set it. |
+The `triage pull request comments` step runs in a scheduled run. It takes each ticket
+whose `pr_triage` schedule is due, the one that has waited longest first. For each open PR
+of the ticket, it does this:
 
-No work is dropped. Set the switch to on again and the next run does the work that
-waited: the ticket is briefed if it is still in Todo with no brief, the pending comments
-are triaged, and a marked PR is due at once if its interval ran out in the meantime.
+1. If the PR's repo has no `REPO_DIRS` entry, it writes a `cron_error` alert naming the
+   repo and goes to the next PR.
+2. It asks `gh pr view` for the PR now. The answer replaces the row's `head_sha`, `state`
+   and `last_pushed_at`. If the PR is no longer open, it goes to the next PR.
+3. It reads the PR's three comment feeds again and stores the comments that are new.
+4. If no comment is pending, it starts no session. A comment is pending when no triage has
+   judged it, `GITHUB_USER` did not write it, and its thread does not end in a reply by
+   `GITHUB_USER`.
+5. Otherwise it starts a headless `/github-pr-comment-triage` session (`pr_triage`, opus,
+   high effort) in the checkout for the PR's repo. The prompt lists the pending comments
+   to judge. It also lists the comments that an earlier triage of the PR judged, and tells
+   the session to read them as context only and not to make items for them. Thus no
+   comment is triaged two times.
 
-A switch stops only what the cron does on its own. A commit range that a person asks for
-on the ticket page is still explained when `explain_diff` is off, because the request
-came from a person. A PR that is not linked to a ticket has no switches, so the cron does
-every job for it.
+From the analysis the run writes one gate task, `Human review of PR comment triage for PR
+#N`, one task per comment that needs a code change, and — when the triage drafted any
+replies — one task carrying all of them. Every one of those tasks depends on the gate, so
+nothing is startable until a human marks the gate done. The ticket goes to `blocked`, is
+flagged `needs_human_eyes`, and a `pr_triaged` alert is raised. A triage that judged
+nothing is an answer, not a failure: the comments are marked triaged, and the block, the
+flag and the alert are not spent on a quiet PR.
 
-To set the switches before a ticket exists, import it with them. On the tickets page,
-"Import ticket" takes one Linear URL and shows the three checkboxes. Clear a checkbox and
-the new ticket has that switch off from the start, so no cron run does that job for it
-first. `POST /api/tickets/import` takes the same switches as `automations`.
+When `gh` cannot describe a PR or read its comments, the step writes a `cron_error` alert
+for that PR; the other PRs still run.
+
+After the step looks at a ticket, the ticket's schedule waits for its next slot. This is
+also true when no session started: a quiet PR costs only the `gh` calls. There is one
+exception. If the run's session allowance (`CRON_MAX_SESSIONS_PER_RUN`) runs out before the
+step gets to all PRs of a ticket, that ticket's schedule stays due. The next minute's tick
+takes it first. The PRs that were triaged already cost nothing then, because their
+comments are marked triaged.
+
+If a "Run now" triage is in flight on a ticket, the tick does not look at that ticket and
+moves its schedule to the next slot. This prevents two sessions on the same comments.
+
+### Scheduling automations per ticket
+
+Each ticket has one schedule for each automation that can run on a clock: `pr_triage` and
+`explain_diff`. A schedule has two parts:
+
+- `enabled`: on or off. Every schedule is off until a person turns it on.
+- `cron`: a cron expression with five fields (minute, hour, day of month, month, day of
+  week). The tick comes once a minute, so the six-field form with seconds is refused.
+
+| Automation | Default `cron` | What each slot does, for each open PR of the ticket |
+|---|---|---|
+| `pr_triage` | `*/10 * * * *` (every ten minutes) | Reads the comments again. Starts a triage session only when a comment is pending (see "Triaging PR comments"). |
+| `explain_diff` | `0 * * * *` (every hour, on the hour) | Asks GitHub for the head. Starts an explanation session only when the head moved since the last explanation (see "Explaining PR diffs"). |
+
+A schedule that nobody has set shows its default `cron`. Turning it on uses that
+expression, unless you send a different one.
+
+**Time zone.** The expression is read in `CRON_TIME_ZONE` (default `America/New_York`), not
+in the zone of the server's clock. `0 9 * * 1-5` fires at nine in the morning New York
+time on weekdays, also across a daylight-saving change. Every time the API returns is UTC.
+
+**Next runs.** The API shows `next_runs` for each schedule: the next three times it fires,
+soonest first. `next_runs` is empty while the schedule is off.
+
+**When a schedule first fires.** Turning a schedule on, or changing its expression, does
+not run it in that minute. The schedule waits for its next slot. To run an automation at
+once, use "Run now".
+
+**Missed slots.** Each schedule stores the next slot it waits for. When the schedule fires,
+its next slot is counted from now, not from the slot that fired. So if no tick came for
+several slots (the machine was asleep, or a long run was in flight), the schedule runs one
+time at the next tick, not once for each slot it missed.
+
+Turning a schedule off drops no work. The comments stay pending, and a branch that moved
+stays unexplained. Turn the schedule on again and its first slot does the work that
+waited.
+
+A schedule stops nothing that a person asks for. "Run now" works when the schedule is
+off, and it does not move the schedule. A commit range that a person asks for is explained
+by the next tick, whatever the schedules of its ticket. A PR that is not linked to a
+ticket has no schedule, so the clock never triages or explains it. Link it to a ticket
+(`PATCH /api/pull-requests/{id}`) to give it the schedules of that ticket.
+
+`PATCH /api/tickets/{id}/automations` sets the schedules. Each change writes an entry on
+the ticket's timeline, so the timeline says who turned a schedule on or off, and when.
+
+To turn schedules on before a ticket exists, import it with them.
+`POST /api/tickets/import` takes `automations`, for example `{"pr_triage": true}`. Each
+schedule set to `true` is on from the start, at its default `cron`.
 
 ### Running an automation on demand
 
 Each automation on the ticket page has a "Run now" button. It does that one job for that
-one ticket at once, and does not wait for the cron. The switch is not checked, because a
-person asked: "Run now" works when the checkbox is clear.
+one ticket at once, and does not wait for a schedule. The schedule is not checked, because
+a person asked: "Run now" works when the schedule is off.
 `POST /api/tickets/{id}/automations/{automation}/run` is the endpoint.
 
 | Automation | What "Run now" does |
 |---|---|
-| `ticket_brief` | Starts a `/ticket-brief` session and replaces the brief the ticket has. The Linear column is not checked, and a brief in `BRIEFS_DIR` is not adopted in its place. |
-| `pr_triage` | Reads the comments of each open PR of the ticket from GitHub again, then starts a triage session for each PR that has a comment nobody answered. |
-| `explain_diff` | Asks GitHub for the head of each open PR of the ticket, then starts an explanation session for each one. The PR does not need an interval, and a head that did not move is explained again. |
+| `ticket_brief` | Starts a headless `/ticket-brief` session (`ticket_brief`, opus, high effort) and replaces the brief the ticket has. This is the only way to write a brief. The Linear column is not checked, and a brief that is already in `BRIEFS_DIR` is not taken in its place. The session row is written before the process starts, so it is visible on the sessions page while it runs. The brief's `md_path` and `html_path` land on the ticket, and `GET /api/tickets/{id}/brief` serves the HTML. |
+| `pr_triage` | Does for this ticket what a due `pr_triage` schedule does: it asks GitHub for each open PR, reads its comments again, and starts a triage session for each PR that has a pending comment. |
+| `explain_diff` | Asks GitHub for the head of each open PR of the ticket, then starts an explanation session for each one that is still open. A head that did not move is explained again. |
 
 The request is refused with `400` when the run has nothing to work on: a brief for a
 ticket with no Linear issue, or a triage or an explanation for a ticket with no open PR.
 
 A press records a `CronRun` of kind `on_demand` with the ticket and the automation, and a
-detached worker does it, the same as for a pass. Only one such run is in flight for each
-ticket and automation; a second press joins the first. On-demand runs do not block a
-pass, an explain-diffs run, or each other. One run can start at most
+detached worker does it, the same as for an import. Only one such run is in flight for each
+ticket and automation; a second press joins the first. On-demand runs do not block an
+import, a scheduled run, or each other. One run can start at most
 `CRON_MAX_SESSIONS_PER_RUN` sessions; if a ticket has more open PRs than that, the run
-leaves the rest and says so.
+leaves the rest and says so in an alert.
 
 While a run is in flight the button reads "Running…" and the page reads the ticket again
 every five seconds. After the run, the row shows when it ran and what it did (`1 brief`,
@@ -239,7 +312,7 @@ PR, so the ticket's explanations are those of its linked PRs.
 
 ### Working directory
 
-Each session that the cron starts runs in a checkout from `REPO_DIRS`. When you import a
+Each session that a run starts runs in a checkout from `REPO_DIRS`. When you import a
 ticket by hand, you can give that ticket a different directory. The usual choice is the
 git worktree where the work on the ticket is done.
 
@@ -249,86 +322,172 @@ that has a name starting with a number (`0_main`, `1_lint`), with the branch tha
 checked out there. Select one, or type a different path. `POST /api/tickets/import` takes
 the path as `working_directory`.
 
-The cron then runs all sessions for that ticket in the directory: the brief, and the
-triage and diff explanations of the ticket's PRs. If the directory is removed later, the
-sessions run in the `REPO_DIRS` checkout again. No alert is written, because a worktree
-is usually removed when the work is done.
+Then all sessions for that ticket run in the directory: the brief, and the triage and diff
+explanations of the ticket's PRs, scheduled or on demand. If the directory is removed
+later, the sessions run in the `REPO_DIRS` checkout again. No alert is written, because a
+worktree is usually removed when the work is done.
 
-A ticket that the cron imports has no working directory, so its sessions run in the
-`REPO_DIRS` checkout. The ticket page shows the directory when a ticket has one.
+A ticket that the header's import makes has no working directory, so its sessions run in
+the `REPO_DIRS` checkout. The ticket page shows the directory when a ticket has one.
 
 ### Explaining PR diffs
 
-A person marks a PR on the ticket page with an explain-diff interval in minutes. An
-`explain_diffs` run has one step, `explain pull request diffs`. For each open PR whose
-interval has run out since it was last checked, the step does this:
+The `explain pull request diffs` step runs in a scheduled run. It does two things, in this
+order:
 
-1. It asks `gh pr view` for the PR now, because the row can be fifteen minutes old. The
-   answer replaces the row's `head_sha`, `state` and `last_pushed_at`, and the PR is
-   marked checked, so it waits out its interval again.
-2. If the PR is no longer open, it stops. A merged or closed PR is not due again.
-3. If the PR already has an explanation of its current `head_sha`, it stops. This is what
-   makes the run idempotent: a session starts only when the branch moved. An unchanged
-   head costs one `gh pr view` per interval and nothing more.
-4. Otherwise it starts a headless `/explain-diff-html` session (`diff_explanation`, opus,
+1. It explains the commit ranges that people asked for and that are still `pending`,
+   oldest request first. A range does not need a schedule, because a person asked for it.
+2. It takes each ticket whose `explain_diff` schedule is due, the one that has waited
+   longest first, and looks at each open PR of the ticket.
+
+For each open PR of a due ticket, the step does this:
+
+1. If the PR's repo has no `REPO_DIRS` entry, it writes a `cron_error` alert naming the
+   missing checkout and goes to the next PR.
+2. It asks `gh pr view` for the PR now, because the row is only as new as the last time
+   something asked. The answer replaces the row's `head_sha`, `state` and
+   `last_pushed_at`.
+3. If the PR is no longer open, it stops. A merged or closed PR keeps the explanation it
+   has.
+4. If the PR already has an explanation of its current `head_sha`, it stops. This is what
+   makes the schedule idempotent: a session starts only when the branch moved. An
+   unchanged head costs one `gh pr view` per slot and nothing more.
+5. Otherwise it starts a headless `/explain-diff-html` session (`diff_explanation`, opus,
    medium effort) in the checkout for the PR's repo. The prompt names the PR, the branch
    and the head, tells the session to `git fetch origin <branch>` and read with `git show`
    or `gh pr diff` (never check out), and names the one file to write:
    `<CRON_WORK_DIR>/explanations/<YYYY-MM-DD>-explanation-<owner>-<repo>-pr<N>-<session id>.html`.
    The skill requires the date prefix.
-5. When the session finishes, the PR gets one `DiffExplanation` row with the path and the
+6. When the session finishes, the PR gets one `DiffExplanation` row with the path and the
    head the session was pointed at. That head is read before the session starts, so a push
    that lands during the run does not look explained. A later explanation replaces the row.
    `GET /api/pull-requests/{id}/explanation` serves the HTML.
 
 A failed session writes a `cron_error` alert naming the PR and leaves the old explanation
-as it was. Its head still differs from the PR's, so the next due check tries again. A PR
-that `gh` cannot describe writes a `cron_error` alert for that PR only; the other PRs still
-run. A PR whose repo has no `REPO_DIRS` entry is not checked and writes a `cron_error`
-alert naming the missing checkout. When the step cannot run at all (a blank `CLAUDE_BIN`
-or `CRON_WORK_DIR`, or a `REPO_DIRS` path that is not a directory), the run writes the
-usual `Skipped ...` alert. In each of these cases the PR is marked checked, so the alert
-repeats once per interval, not once per minute. The run shares
-`CRON_MAX_SESSIONS_PER_RUN` like a pass does; a PR that does not fit is not checked, so it
-stays due and the next minute's run takes it first.
+as it was. Its head still differs from the PR's, so the next slot of the schedule tries
+again. A PR that `gh` cannot describe writes a `cron_error` alert for that PR only; the
+other PRs still run. These alerts repeat once per slot of the ticket's schedule, not once
+per minute.
 
-`POST /api/crons/explain-diffs/run` answers `204` and records no run when no PR is due, so
-the run history does not fill with one row per minute.
+After the step looks at a ticket, the ticket's schedule waits for its next slot, also when
+no PR needed an explanation. As for triage, a ticket that the run's session allowance did
+not reach stays due, and the next minute's tick takes it first. If a "Run now" explanation
+is in flight on the ticket, the tick does not look at the ticket and moves its schedule to
+the next slot.
+
+A scheduled run has one session allowance, `CRON_MAX_SESSIONS_PER_RUN`. Explanations run
+first and spend from it first: the commit ranges, because a person asked for them and
+waits, then the tickets whose `explain_diff` schedule is due. Triage runs after that.
+
+`POST /api/crons/tick` answers `204` and records no run when no schedule is due and no
+commit range is pending, so the run history does not fill with one row per minute.
 
 **Last push.** GitHub no longer reports when a branch was pushed. The import asks `gh` for
 the PR's `commits` and uses the newest `committedDate` as `last_pushed_at`. A rebase, an
 amend or a squash resets the committer date, so this follows force-pushes in practice. A
 push of commits that were made earlier shows the earlier time.
 
+### Rebasing open PRs onto main
+
+`rebase_prs` is a **global automation**: it is about all your open PRs, not one ticket.
+It has one schedule, which is off until you turn it on. The default `cron` is
+`0 3 * * *`: three in the morning, read in `CRON_TIME_ZONE` (default
+`America/New_York`). `GET /api/automations` shows it, `PATCH /api/automations/rebase_prs`
+sets it, and `POST /api/automations/rebase_prs/run` runs it now, also when it is off.
+
+**What a run does.** For each repo in `GITHUB_REPOS`, the run reads the open PRs of
+`GITHUB_USER` with `gh`. It does the PRs one at a time, never in parallel:
+
+1. A draft is skipped. A PR whose base branch is not `main` is skipped too, because it is
+   stacked on another PR: a rebase onto `main` would pull the lower PR's commits into it.
+2. The run fetches `main` and the PR's branch into the `REPO_DIRS` checkout
+   (`git fetch origin +refs/heads/main:refs/remotes/origin/main
+   +refs/heads/<branch>:refs/remotes/origin/<branch>`). If `main` is already an ancestor of
+   the branch (`git merge-base --is-ancestor`), the PR is up to date and no session starts.
+3. Otherwise the run makes a temporary detached worktree at the fetched commit, at
+   `<CRON_WORK_DIR>/rebase/<owner>__<repo>-<number>`. A worktree that an earlier crash
+   left there is removed first. Your own checkout and your own worktrees are never
+   touched, and no local branch is made or moved.
+4. One headless Claude Code session (`pr_rebase`, opus, high effort) runs in that
+   worktree. It runs `git rebase origin/main`. **The session resolves every merge conflict
+   itself**: it reads both sides, keeps the PR's intent and adopts `main`'s changes, then
+   runs `git add` and `git rebase --continue` until the rebase is done. It must not abort,
+   skip, squash, drop or reword the PR's commits, or change anything that is not part of
+   a conflict. When it resolved conflicts, it can run quick checks on the conflicted
+   files with at most 2 CPUs (`GOMAXPROCS=2`).
+5. The session pushes with exactly
+   `git push --force-with-lease=refs/heads/<branch>:<fetched sha> origin HEAD:refs/heads/<branch>`.
+   The lease is the commit that was fetched in step 2, so a push that someone made after
+   that is never overwritten: the push is refused and the PR fails. **Git hooks run.** If a
+   hook fails because of the rebase, the session fixes the cause, commits the fix and
+   pushes again. `--no-verify` is denied.
+6. The session writes a result (`outcome`, `resolved_conflict_files`, `note`) to
+   `<CRON_WORK_DIR>/rebase/results/<session id>.json`. The worktree is then removed
+   (`git worktree remove --force`), also when the session failed or timed out.
+7. The run does not trust the session's result. It fetches the branch again and checks
+   that it now contains the `main` that was fetched in step 2. If yes, the PR is rebased.
+   If no, or if the session failed or timed out, the run writes a `pr_rebase_failed`
+   alert. The alert links to the PR row when the tracker has one, and quotes the
+   session's note. Then the next PR gets its turn.
+
+A repo with no `REPO_DIRS` entry writes a `cron_error` alert naming the repo, and the run
+continues with the next repo. The step needs `GITHUB_USER`, `GITHUB_REPOS`, `REPO_DIRS`,
+`CLAUDE_BIN` and `CRON_WORK_DIR`; a blank one, or a `REPO_DIRS` path that is not a
+directory, skips the step with a `cron_error` alert like every other step. The run's
+`summary` reads, for example, `2 rebased, 1 up to date, 1 skipped, 1 failed`.
+
+`CRON_MAX_SESSIONS_PER_RUN` does not apply to this run. Every PR that is behind `main`
+gets its session, one after the other. Each session still has `CLAUDE_MAX_BUDGET_USD` and
+`CLAUDE_SESSION_TIMEOUT_SECONDS`.
+
+**Missed slots.** A per-ticket schedule that missed its slot runs at the next tick. This
+schedule does not, if the tick is more than two hours late (`MISSED_SLOT_GRACE` in
+`services/global_automations.py`). For example, when the laptop was asleep at 3 AM and
+the first tick comes at 9 AM, the run does not start: a force-push at that time could
+land under a person who is working on the branch. The schedule moves to its next slot.
+When the slot fires, the next slot is counted from now, as for the per-ticket schedules.
+
+> **Warning:** After a rebase, the branch on GitHub has new commits. A local checkout of
+> that branch (yours, or a ticket's worktree) has diverged from it. Before you work on it
+> again, run `git fetch` and `git reset --hard origin/<branch>` if you have no local
+> commits, or `git pull --rebase` if you do. A plain `git push` from the old checkout is
+> refused, and `git push --force` would undo the rebase.
+
 ### Single flight and the worker
 
-`POST /api/crons/run` does not do the work. It records the run and starts a detached
-worker, `manage.py run_cron <id>`, under the same interpreter, in its own process session
-(`start_new_session=True`), with its output appended to
+`POST /api/crons/tick` and `POST /api/crons/import` do not do the work. Each records the run
+and starts a detached worker, `manage.py run_cron <id>`, under the same interpreter, in its
+own process session (`start_new_session=True`), with its output appended to
 `<CRON_WORK_DIR>/crons/run-<id>.log`. Then it answers `202` with a run already `running`.
 
-The work lives outside the web process for two reasons: a pass talks to Linear, GitHub and
-Claude Code and takes minutes, which is far longer than a request should be held open; and
-the dev server autoreloads, so a run inside it would be killed half-finished the next time
-you save a file. Detaching the worker is what lets it survive that reload.
+The work lives outside the web process for two reasons: a run talks to Linear, GitHub and
+Claude Code and can take minutes, which is far longer than a request should be held open;
+and the dev server autoreloads, so a run inside it would be killed half-finished the next
+time you save a file. Detaching the worker is what lets it survive that reload.
 
 Only one run of each kind runs at a time, except on-demand runs, which are one at a time
-for each ticket and automation (`one_running_on_demand_run_per_ticket_automation`). A pass
-and an explain-diffs run can be in flight
-together, because they are different jobs on different clocks. A caller that arrives while
-a run of its kind is in flight joins it: `200` with the run already running, and no second
-worker. The check in the view is not what makes this safe — the
+for each ticket and automation (`one_running_on_demand_run_per_ticket_automation`). An
+import and a scheduled run can be in flight together, because they are different jobs. A
+caller that arrives while a run of its kind is in flight joins it: `200` with the run
+already running, and no second worker. The tick joins before it looks for due work. What
+falls due while a scheduled run is in flight stays due, and the first tick after that run
+ends takes it. The check in the view is not what makes this safe — the
 `one_running_cron_run_per_kind` partial unique constraint is, so two callers racing never
 both start a run of one kind; the one the database refuses joins the other, or starts its
-own if that one has already finished. `POST /api/crons/explain-diffs/run` uses the same
-code as `POST /api/crons/run`, and the worker is the same `run_cron <id>`: the row says
-which kind it is. Before that check, any run whose worker pid is no longer a live
-process is reaped: marked `failed` with a `cron_error` alert saying the worker is gone, so
-a machine that rebooted mid-run does not block the cron for ever.
+own if that one has already finished. Both endpoints use the same code, and the worker is
+the same `run_cron <id>`: the row says which kind it is. Before that check, any run whose
+worker pid is no longer a live process is reaped: marked `failed` with a `cron_error`
+alert saying the worker is gone, so a machine that rebooted mid-run does not block the
+cron for ever.
 
 ### Safety guarantees
 
-Everything the cron starts is read-only outside this app's own database.
+Everything the cron starts is read-only outside this app's own database, with one
+exception: the nightly rebase (see "Rebasing open PRs onto main") force-pushes each PR
+branch of `GITHUB_USER` that it rebased. It does so only with
+`--force-with-lease=refs/heads/<branch>:<fetched sha>`, as the one exact push command its
+allow list contains, with hooks, and only when you turned its schedule on or pressed
+"Run".
 
 - The Linear client has query methods only. It sends GraphQL queries and nothing else, so
   no cron run can write to Linear.
@@ -359,27 +518,30 @@ Everything the cron starts is read-only outside this app's own database.
   `<CRON_WORK_DIR>/explanations/`.
 - Drafted replies are never posted. They land in a task that is blocked by the human review
   gate, so a person reads them before anyone answers a reviewer.
-- A run may start at most `CRON_MAX_SESSIONS_PER_RUN` sessions, briefs and triage sharing
-  the one allowance (an explain-diffs run has its own), and every session runs under `--max-budget-usd` and a timeout. Work
-  that does not fit is picked up by the next pass; it is deferred, never dropped.
+- A run may start at most `CRON_MAX_SESSIONS_PER_RUN` sessions, whatever they are for; in a
+  scheduled run, triage and explanations share the one allowance. Every session runs under
+  `--max-budget-usd` and a timeout. In a scheduled run, work that does not fit stays due
+  and the next minute's tick takes it; it is deferred, never dropped.
+- No schedule is on until a person turns it on, so the clock starts no paid session for a
+  ticket that nobody chose.
 - A triage that fails leaves its comments untriaged, writes no tasks, and does not block
-  the ticket. The next pass retries it.
+  the ticket. The next slot of the ticket's `pr_triage` schedule retries it.
 
 ### Scheduling it
 
-Either trigger works, and both end up in the same `execute`, so a run behaves the same
-whichever asked for it. From the system crontab, every fifteen minutes:
+The clock is one line in the system crontab, every minute:
 
 ```
-*/15 * * * * curl -s -X POST http://127.0.0.1:8000/api/crons/run
+* * * * * curl -s -X POST http://127.0.0.1:8000/api/crons/tick
 ```
 
-The explain-diffs run goes on its own line, every minute. It does nothing, and records
-nothing, in a minute when no marked PR is due:
+In a minute when no schedule is due and no commit range is pending, the tick does nothing
+and records nothing. The schedules on each ticket decide when each automation runs; the
+crontab line only has to call the tick every minute. A schedule fires on the first tick at
+or after its slot, so a line that runs less often makes every schedule late.
 
-```
-* * * * * curl -s -X POST http://127.0.0.1:8000/api/crons/explain-diffs/run
-```
+An import has no crontab line. Press "Import" in the header, or call
+`POST /api/crons/import`.
 
 Or in the foreground, without the web server:
 
@@ -387,36 +549,62 @@ Or in the foreground, without the web server:
 cd backend && uv run python manage.py run_cron
 ```
 
-With no argument the command records a new pass (`trigger: command`; `--trigger api` says
-otherwise) and does the work in the foreground. `run_cron --kind explain_diffs` records an
-explain-diffs run instead; unlike the endpoint, it records one even when no PR is due.
-`run_cron <id>` executes a run that is already recorded, which is what the detached worker
-is given; `--kind` is ignored then, because the row already has one. The command does not
-join a run in flight the way the endpoint does: while a run of the same kind is running,
-the `one_running_cron_run_per_kind` constraint refuses the insert and the command fails.
+With no argument the command records a new scheduled run (`trigger: command`;
+`--trigger api` says otherwise) and does the work in the foreground. Unlike the tick, it
+records a run when nothing is due; that run does no step. `run_cron --kind import` records
+an import instead. `run_cron <id>` executes a run that is already recorded, which is what
+the detached worker is given; `--kind` is ignored then, because the row already has one.
+The command does not join a run in flight the way the endpoints do: while a run of the
+same kind is running, the `one_running_cron_run_per_kind` constraint refuses the insert
+and the command fails.
 
 ### Configuration
 
 Every variable below is read from `backend/.env` (copy `backend/.env.example`). Nothing is
 guessed: when a variable a step needs is blank, that step is skipped and the run writes a
-`cron_error` alert reading `Skipped <step>: set <VARIABLE>.`. The rest of the pass carries
+`cron_error` alert reading `Skipped <step>: set <VARIABLE>.`. The rest of the run carries
 on.
 
 | Variable | What it is | Blank means |
 |---|---|---|
 | `LINEAR_API_KEY` | Linear personal API key, sent as the raw `Authorization` header. Used read-only. | Ticket import is skipped, and `POST /api/tickets/import` answers `400`. |
-| `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person (matched ignoring case) that are not in triage, completed or canceled are the ones the cron imports. | Ticket import is skipped. |
+| `LINEAR_ASSIGNEE_EMAIL` | Issues assigned to this person (matched ignoring case) that are not in triage, completed or canceled are the ones an import takes. | Ticket import is skipped. |
 | `GITHUB_USER` | GitHub login whose open PRs are imported. Comments by this login count as answers, so they never become pending. | PR import and comment triage are skipped. |
 | `GITHUB_REPOS` | Repos to import from, comma separated `owner/repo`. | PR import is skipped. |
-| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. A ticket that was imported with a working directory runs its sessions there instead (see "Working directory"). | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps of that run's kind. |
+| `REPO_DIRS` | Local checkout per repo, `repo=path;repo=path`. A brief session runs in the first one; a triage or diff explanation session runs in the one for its PR's repo. A ticket that was imported with a working directory runs its sessions there instead (see "Working directory"). | Briefs, triage and diff explanations are skipped. A path that is not a directory skips them too, with one alert per run naming `REPO_DIRS`, the path, and the steps that the run had work for. |
 | `BRIEFS_DIR` | Where `/ticket-brief` writes briefs, and the only directory a brief session may write to. | Briefs are skipped. |
 | `CLAUDE_BIN` | The Claude Code executable. Defaults to `claude`. | Briefs, triage and diff explanations are skipped. |
 | `CLAUDE_SESSION_TIMEOUT_SECONDS` | Wall-clock limit per spawned session. Defaults to `1800`. | Never blank; a timed-out session is recorded `failed` with a `cron_error` alert. |
 | `CLAUDE_MAX_BUDGET_USD` | `--max-budget-usd` per spawned session. Defaults to `5`. | Never blank. |
-| `CRON_MAX_SESSIONS_PER_RUN` | How many sessions one run may start, briefs and triage together; an explain-diffs run has the same allowance of its own. Defaults to `3`. | Never blank. |
-| `CRON_WORK_DIR` | Scratch space the cron owns: worker logs under `crons/`, triage analyses under `triage/`, diff explanations under `explanations/`. Defaults to `backend/var`. | Triage and diff explanations are skipped. |
+| `CRON_MAX_SESSIONS_PER_RUN` | How many sessions one run may start, whatever they are for. In a scheduled run, triage and explanations share it. Defaults to `3`. | Never blank. |
+| `CRON_WORK_DIR` | Scratch space the cron owns: worker logs under `crons/`, triage analyses under `triage/`, diff explanations under `explanations/`, the nightly rebase's temporary worktrees and results under `rebase/`. Defaults to `backend/var`. | Triage, diff explanations and the nightly rebase are skipped. |
+| `CRON_TIME_ZONE` | The time zone that each ticket's schedule expressions are read in, as an IANA name such as `Europe/London`. Defaults to `America/New_York`. | Never blank. |
 | `WORKTREES_DIR` | The directory whose numbered subdirectories are the worktrees that "Import ticket" lists (see "Working directory"). Defaults to `/home/brendon/Documents/work/Jobs/avantos/code/worktrees`. | The dropdown is empty. You can still type a path. |
 | `DEFAULT_WORKING_DIRECTORY` | The directory that the "Working directory" field starts on. Defaults to `0_main` in `WORKTREES_DIR`. | The field starts empty, and an import without a path uses the `REPO_DIRS` checkout. |
+
+### Upgrading from the two-line crontab
+
+> **Note:** Read this if your crontab still calls the endpoints that this version removed.
+
+Migration `0025_automation_schedules` replaces the per-ticket switches and the per-PR
+explain interval with per-ticket schedules. `make dev` runs it, or run
+`cd backend && uv run python manage.py migrate`. The migration renames the kinds of the
+old runs in the history: `pass` becomes `import`, and `explain_diffs` becomes `scheduled`.
+
+After the migration, do these steps:
+
+1. Remove the two old lines from the crontab, the one that calls `/api/crons/run` and the
+   one that calls `/api/crons/explain-diffs/run`. These endpoints no longer exist. Add the
+   one tick line from "Scheduling it".
+2. Turn on the schedules that you want, on each ticket. Every schedule starts off, also on
+   a ticket that existed before the migration and had its switches on.
+3. For each PR that had an explain-diff interval, turn on the `explain_diff` schedule of its
+   ticket. The interval was removed and nothing replaces it on the PR. A PR with no ticket
+   is never explained by the clock; link it to a ticket first.
+4. If you do not want schedules read in New York time, set `CRON_TIME_ZONE`.
+
+Imports and briefs no longer happen by themselves. Press "Import" in the header to read
+Linear and GitHub, and press "Run now" for `ticket_brief` to write a brief.
 
 ## Requirements and questions
 
@@ -621,9 +809,13 @@ linear_state_name, linear_state_type, automations, project, labels, parent_id, c
 updated_at
 ```
 
-`automations` is `{ticket_brief, pr_triage, explain_diff}`, one boolean for each job the
-cron does to a ticket on its own; all `true` until somebody sets one to off (see
-"Excluding a ticket from an automation").
+`automations` is `{pr_triage, explain_diff}`, one schedule for each automation that can
+run on a clock (see "Scheduling automations per ticket"). Each schedule is
+`{enabled, cron, next_runs}`. `enabled` is `false` until somebody turns it on. `cron` is
+the five-field expression, read in `CRON_TIME_ZONE`; a schedule that nobody has set shows
+its default. `next_runs` is the next three times the schedule fires, soonest first, in
+UTC; it is `[]` while `enabled` is `false`. A brief has no schedule, so it is not in
+`automations`.
 
 `linear_identifier` is the Linear key (`CON-7`), stored uppercase and unique. It is set by
 the ticket import, or by the import adopting a ticket somebody raised by hand; the API
@@ -751,7 +943,10 @@ curl -s 'http://localhost:8000/api/tickets?status=blocked&status=needs-help'
     "linear_identifier": null,
     "linear_state_name": "",
     "linear_state_type": "",
-    "automations": { "ticket_brief": true, "pr_triage": true, "explain_diff": true },
+    "automations": {
+      "pr_triage": { "enabled": false, "cron": "*/10 * * * *", "next_runs": [] },
+      "explain_diff": { "enabled": false, "cron": "0 * * * *", "next_runs": [] }
+    },
     "project": "avantos",
     "labels": ["ai", "docs"],
     "created_at": "2026-09-13T04:21:36.835Z",
@@ -1022,31 +1217,55 @@ Clearing it from the UI (`actor_session_id: "human"`, `value: false`) appends
 
 #### `PATCH /api/tickets/{id}/automations`
 
-Set the ticket's automation switches (see "Excluding a ticket from an automation"). Body:
-`ticket_brief`, `pr_triage`, `explain_diff` (each a boolean, each optional) and
-`actor_session_id` (required). A key you leave out is not changed. Each switch that
-changes writes a `field_change` entry with body `<name> turned off <job>` or
-`<name> turned on <job>`, where `<job>` is `ticket briefs`, `PR comment triage` or
-`diff explanations`. A switch set to the value it already has writes nothing.
+Set the ticket's automation schedules (see "Scheduling automations per ticket"). Body:
+`pr_triage` and `explain_diff` (each optional) and `actor_session_id` (required). Each of
+the two is `{enabled?, cron?}`: `enabled` is a boolean, and `cron` is a cron expression
+with five fields. A key you leave out is not changed, at either level. Extra spaces in
+`cron` are removed before it is stored. Returns the `TicketDetail`, whose `automations`
+shows each schedule with its `next_runs`.
 
-`422` when a switch is `null` or not a boolean.
+When a schedule is on after the request and something about it changed, its next slot is
+counted again from now. The schedule waits for that slot; it does not run in this minute.
+
+Each change writes one `field_change` entry:
+
+| Change | Body |
+|---|---|
+| `enabled` goes from `false` to `true` | `<name> turned on <job> (<cron>)` |
+| `enabled` goes from `true` to `false` | `<name> turned off <job>` |
+| `cron` changes | `<name> changed the schedule of <job> from <old> to <new>` |
+
+`<job>` is `PR comment triage` or `diff explanations`. A request that changes `cron` and
+turns the schedule on writes two entries, the `cron` change first. A value that the
+schedule already has writes nothing.
+
+`422` when `cron` cannot be scheduled: it does not have five fields, or a field is out of
+range (`61 * * * *`). The error message says why. `422` also when a key is `null`, or when
+`enabled` is not a boolean.
 
 ```bash
 curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Type: application/json' \
-  -d '{"pr_triage":false,"actor_session_id":"human"}'
+  -d '{"pr_triage":{"enabled":true},"actor_session_id":"human"}'
 ```
 
 ```json
 {
   "id": 1,
-  "automations": { "ticket_brief": true, "pr_triage": false, "explain_diff": true },
+  "automations": {
+    "pr_triage": {
+      "enabled": true,
+      "cron": "*/10 * * * *",
+      "next_runs": ["2026-12-01T15:10:00Z", "2026-12-01T15:20:00Z", "2026-12-01T15:30:00Z"]
+    },
+    "explain_diff": { "enabled": false, "cron": "0 * * * *", "next_runs": [] }
+  },
   "timeline": [
     {
       "id": 8,
       "kind": "field_change",
       "actor": { "session_id": "human", "name": "human", "directory": null },
-      "body": "human turned off PR comment triage",
-      "created_at": "2026-09-13T04:21:36.890Z",
+      "body": "human turned on PR comment triage (*/10 * * * *)",
+      "created_at": "2026-12-01T15:03:12.440Z",
       "from_status": null,
       "to_status": null,
       "reason": null
@@ -1056,11 +1275,27 @@ curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Typ
 }
 ```
 
+To explain the ticket's PRs at nine in the morning on weekdays, in `CRON_TIME_ZONE`:
+
+```bash
+curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Type: application/json' \
+  -d '{"explain_diff":{"enabled":true,"cron":"0 9 * * 1-5"},"actor_session_id":"human"}'
+```
+
+To turn triage off again:
+
+```bash
+curl -s -X PATCH http://localhost:8000/api/tickets/1/automations -H 'Content-Type: application/json' \
+  -d '{"pr_triage":{"enabled":false},"actor_session_id":"human"}'
+```
+
 #### `POST /api/tickets/{id}/automations/{automation}/run`
 
 Run one automation on the ticket now (see "Running an automation on demand").
 `automation` is `ticket_brief`, `pr_triage` or `explain_diff`. No body, no actor, and no
-timeline entry. The ticket's switch for the automation is not checked.
+timeline entry. The ticket's schedule for the automation is not checked, and the run does
+not move it. `ticket_brief` has no schedule; this endpoint is the only way to write a
+brief.
 
 Returns the `TicketDetail`: `202` when this call started the run, `200` when a run of that
 automation was already in flight for the ticket and the call joined it. In both cases
@@ -1231,23 +1466,25 @@ curl -s http://localhost:8000/api/tickets/1/brief -o brief.html
 
 #### `POST /api/tickets/import`
 
-Imports the Linear issues that a list of URLs points to. Use it for issues the cron does
-not import: issues in triage, issues that are completed or canceled, or issues assigned
-to another person. The issue's state and assignee are not checked. The rules are the same as the cron's: a new
-ticket gets tags and a `new_ticket` alert, and a hand-made ticket with the same identifier
-is adopted.
+Imports the Linear issues that a list of URLs points to. Use it for issues the header's
+import does not take: issues in triage, issues that are completed or canceled, or issues
+assigned to another person. The issue's state and assignee are not checked. The rules are
+the same as for the header's import: a new ticket gets tags and a `new_ticket` alert, and
+a hand-made ticket with the same identifier is adopted.
 
 Body: `{"urls": ["https://linear.app/avantos/issue/CON-9/...", ...]}`. Three more keys are
 optional. The first two go together:
 
-- `automations` gives the switches for the tickets that this call makes, for example
-  `{"ticket_brief": false}` (see "Excluding a ticket from an automation"). A switch that
-  you do not give stays on. The switches are set in the same transaction as the ticket, so
-  no cron run sees the ticket without them. Each switch that is off writes a `field_change`
-  entry on the timeline of the new ticket. A ticket that is `adopted` or that `exists`
-  keeps the switches it has.
+- `automations` turns on schedules for the tickets that this call makes. It is
+  `{pr_triage?, explain_diff?}`, each a boolean (see "Scheduling automations per
+  ticket"). `true` makes the ticket with that schedule on, at its default `cron`. A key
+  that is `false`, or that you do not give, stays off. There is no `ticket_brief` key,
+  because a brief has no schedule. The schedules are set in the same transaction as the
+  ticket. Each schedule that is turned on writes a `field_change` entry on the timeline of
+  the new ticket, for example `human turned on PR comment triage (*/10 * * * *)`. A ticket
+  that is `adopted` or that `exists` keeps the schedules it has.
 - `actor_session_id` is the actor for those timeline entries. It is necessary when
-  `automations` gives a switch (`422` without it, `400 unknown actor` for a session that is
+  `automations` gives a key (`422` without it, `400 unknown actor` for a session that is
   not registered).
 - `working_directory` is the directory where the sessions for the new tickets run (see
   "Working directory"). It must be an absolute path to a directory on this machine. A
@@ -1277,12 +1514,12 @@ curl -s -X POST http://localhost:8000/api/tickets/import -H 'Content-Type: appli
   -d '{"urls": ["https://linear.app/avantos/issue/CON-9/retry-the-webhook"]}'
 ```
 
-To import one issue and keep the cron from writing a brief for it:
+To import one issue with its comment triage on from the start:
 
 ```bash
 curl -s -X POST http://localhost:8000/api/tickets/import -H 'Content-Type: application/json' \
   -d '{"urls": ["https://linear.app/avantos/issue/CON-9/retry-the-webhook"],
-       "automations": {"ticket_brief": false}, "actor_session_id": "human"}'
+       "automations": {"pr_triage": true}, "actor_session_id": "human"}'
 ```
 
 To import one issue and run its sessions in a worktree:
@@ -1457,22 +1694,37 @@ created_at, finished_at
 ```
 
 `status` is `running`, `finished`, or `failed`. `trigger` is `api` or `command`. `kind` is
-`pass`, `explain_diffs` or `on_demand`; an explain-diffs run's `summary` reads like
-`1 explanation`. `ticket_id` and `automation` say what an `on_demand` run was asked to do,
-and are `null` for the other kinds. `automation` is an automation (`ticket_brief`,
-`pr_triage`, `explain_diff`) or a ticket check (`requirements`, `questions`). `summary`
-and `error` are `""` until there is something to say; `pid` is the detached worker's
-process id, `null` for a run started by the command in the foreground. `finished_at` is
-`null` while the run is in flight.
+`scheduled`, `import` or `on_demand`. A scheduled run's `summary` reads like
+`1 explanation, 1 triage`, and an import's like `2 tickets, 3 pull requests`. `ticket_id`
+and `automation` say what an `on_demand` run was asked to do, and are `null` for the other
+kinds. `automation` is an automation (`ticket_brief`, `pr_triage`, `explain_diff`) or a
+ticket check (`requirements`, `questions`). `summary` and `error` are `""` until there is
+something to say; `pid` is the detached worker's process id, `null` for a run started by
+the command in the foreground. `finished_at` is `null` while the run is in flight.
 
-#### `POST /api/crons/run`
+#### `POST /api/crons/tick`
 
-Start a pass. No body. Returns `202` with a `CronRun` that is already `running` and whose
-worker has been started, or `200` with the run already in flight when there is one. The
-`200` is not an error: the caller joins that run, and no second worker is launched.
+The clock. A system cron line calls it every minute (see "Scheduling it"). No body. The
+answer is one of these, checked in this order:
+
+- `200` with the scheduled run already in flight, when there is one. No second worker
+  starts. What fell due in the meantime stays due for the next tick.
+- `204` with no body, and no run recorded, when no schedule is due and no commit range is
+  pending.
+- `202` with a new `CronRun` (`kind: "scheduled"`) that is already `running` and whose
+  worker has been started.
+
+The same tick also starts the nightly rebase when its global schedule is due (see
+"Rebasing open PRs onto main"). That run is a different kind, so it starts next to a
+scheduled run. When the tick did nothing for the scheduled kind, the answer is the
+rebase run instead (`202` when started, `200` when one was already in flight), and only
+when neither has anything is it `204`. A rebase slot more than two hours old is not run;
+the schedule moves to its next slot.
+
+An import in flight does not stop it.
 
 ```bash
-curl -s -X POST http://localhost:8000/api/crons/run
+curl -s -X POST http://localhost:8000/api/crons/tick
 ```
 
 ```json
@@ -1480,7 +1732,9 @@ curl -s -X POST http://localhost:8000/api/crons/run
   "id": 1,
   "status": "running",
   "trigger": "api",
-  "kind": "pass",
+  "kind": "scheduled",
+  "ticket_id": null,
+  "automation": null,
   "summary": "",
   "error": "",
   "pid": 48213,
@@ -1490,36 +1744,65 @@ curl -s -X POST http://localhost:8000/api/crons/run
 }
 ```
 
-A second call while that run is in flight answers `200` with the same row. Once the worker
-is done the run reads:
+Once the worker is done the run reads:
 
 ```json
 {
   "id": 1,
   "status": "finished",
-  "summary": "2 tickets, 1 brief, 3 pull requests, 1 triage",
+  "summary": "1 triage",
   "finished_at": "2026-09-17T09:18:44.905Z",
   "...": "..."
 }
 ```
 
-#### `POST /api/crons/explain-diffs/run`
+#### `POST /api/crons/import`
 
-Start an explain-diffs run (see "Explaining PR diffs"). No body. Returns `200` with the
-explain-diffs run already in flight when there is one; else `204` with no body, and no run
-recorded, when no marked PR is due; else `202` with a new `CronRun` (`kind:
-"explain_diffs"`) that is already `running` and whose worker has been started. A pass in
-flight does not stop it.
+Start an import (see "Crons"). The "Import" button in the header calls it. No body.
+Returns `202` with a `CronRun` (`kind: "import"`) that is already `running` and whose
+worker has been started, or `200` with the import already in flight when there is one.
+The `200` is not an error: the caller joins that run, and no second worker is launched. A
+scheduled run in flight does not stop it.
 
 ```bash
-curl -s -X POST http://localhost:8000/api/crons/explain-diffs/run
+curl -s -X POST http://localhost:8000/api/crons/import
+```
+
+```json
+{
+  "id": 2,
+  "status": "running",
+  "trigger": "api",
+  "kind": "import",
+  "ticket_id": null,
+  "automation": null,
+  "summary": "",
+  "error": "",
+  "pid": 48390,
+  "started_at": "2026-09-17T09:20:03.118Z",
+  "created_at": "2026-09-17T09:20:03.118Z",
+  "finished_at": null
+}
+```
+
+A second call while that run is in flight answers `200` with the same row. Once the worker
+is done the run reads:
+
+```json
+{
+  "id": 2,
+  "status": "finished",
+  "summary": "2 tickets, 3 pull requests",
+  "finished_at": "2026-09-17T09:20:41.502Z",
+  "...": "..."
+}
 ```
 
 #### `GET /api/crons/summary`
 
-Whether a pass is running, and the latest pass whatever its state. The header reads this.
-Explain-diffs runs are not counted here: they run every minute a PR is due, and would hide
-the pass.
+Whether an import is running, and the latest import whatever its state. The header reads
+this. Scheduled and on-demand runs are not counted here: a scheduled run starts whenever a
+schedule falls due, and would hide the import.
 
 ```bash
 curl -s http://localhost:8000/api/crons/summary
@@ -1529,29 +1812,71 @@ curl -s http://localhost:8000/api/crons/summary
 {
   "running": false,
   "last_run": {
-    "id": 1,
+    "id": 2,
     "status": "finished",
     "trigger": "api",
-    "kind": "pass",
-    "summary": "2 tickets, 1 brief, 3 pull requests, 1 triage",
+    "kind": "import",
+    "ticket_id": null,
+    "automation": null,
+    "summary": "2 tickets, 3 pull requests",
     "error": "",
-    "pid": 48213,
-    "started_at": "2026-09-17T09:15:00.412Z",
-    "created_at": "2026-09-17T09:15:00.412Z",
-    "finished_at": "2026-09-17T09:18:44.905Z"
+    "pid": 48390,
+    "started_at": "2026-09-17T09:20:03.118Z",
+    "created_at": "2026-09-17T09:20:03.118Z",
+    "finished_at": "2026-09-17T09:20:41.502Z"
   }
 }
 ```
 
-`last_run` is `null` before the first pass.
+`last_run` is `null` before the first import.
 
 #### `GET /api/crons/runs`
 
-Every run of both kinds as `CronRun[]`, newest first.
+Every run of every kind as `CronRun[]`, newest first.
 
 #### `GET /api/crons/runs/{id}`
 
 One run as `CronRun`. Unknown id returns `404`.
+
+### Automations
+
+Global automations are about all your work, not one ticket. Today there is one,
+`rebase_prs` (see "Rebasing open PRs onto main").
+
+#### `GET /api/automations`
+
+A list of `GlobalAutomation`. `next_runs` is the next three slots (UTC), empty while
+`enabled` is false. `last_run` is the newest `CronRun` of kind `rebase_prs`, whoever
+started it; `running` says whether one is in flight.
+
+```json
+[
+  {
+    "automation": "rebase_prs",
+    "label": "Rebase open PRs onto main",
+    "description": "Rebases each of your open pull requests onto the newest main, ...",
+    "enabled": true,
+    "cron": "0 3 * * *",
+    "next_runs": ["2026-12-02T08:00:00Z", "2026-12-03T08:00:00Z", "2026-12-04T08:00:00Z"],
+    "last_run": null,
+    "running": false
+  }
+]
+```
+
+#### `PATCH /api/automations/{automation}`
+
+Body `GlobalAutomationIn`: `{"enabled": true}`, `{"cron": "0 4 * * 1-5"}`, or both. A key
+left out is kept; `null` is refused with `422`. A `cron` that cannot be scheduled answers
+`422` with the reason, as on a ticket's schedule. Turning it on, or changing `cron`, makes
+it wait for its next slot from now; turning it off clears the slot. The answer is the
+`GlobalAutomation`.
+
+#### `POST /api/automations/{automation}/run`
+
+Runs it now, also when it is off, and does not move the schedule. `202` with the new
+`CronRun` (`kind: "rebase_prs"`), or `200` with the run already in flight. A detached
+worker does the work, as for an import.
 
 ### Alerts
 
@@ -1570,6 +1895,7 @@ id, kind, message, ticket, session, pull_request, cron_run_id, viewed_at, hidden
 | `pr_triaged` | A triage session judged a PR's comments; its ticket is now blocked and flagged. |
 | `pr_unlinked` | A PR names no ticket this app knows. Raised once, not again until it is hidden. |
 | `cron_error` | A step was skipped for missing config, a step raised, a spawned session failed, or a run was abandoned by its worker. |
+| `pr_rebase_failed` | The nightly rebase could not bring a PR up to date with `main`: the session failed or timed out, or the branch on GitHub still does not contain `main` afterwards. Quotes the session's note, and links the PR row when there is one. |
 
 Every link is nullable, because an alert is about the event and not about any one row.
 `ticket` is `{id, title}`; `pull_request` is `{id, number}`; `session` is the full `Actor`
@@ -1612,7 +1938,7 @@ curl -s 'http://localhost:8000/api/alerts?hidden=true'
     "ticket": null,
     "session": null,
     "pull_request": null,
-    "cron_run_id": 1,
+    "cron_run_id": 3,
     "viewed_at": null,
     "hidden_at": null,
     "created_at": "2026-09-17T09:15:02.008Z"
@@ -1660,21 +1986,24 @@ itself uses, `(repo, number)`. The `PullRequestItem` shape:
 
 ```
 id, repo, number, url, title, branch, head_sha, state, author, ticket_id, comment_count,
-last_triage_session, last_pushed_at, explain_diff_interval_minutes, explanation
+last_triage_session, last_pushed_at, explanation
 ```
 
 `state` is lower-cased on the way in (`open`, `merged`, `closed`), so it reads like every
-other state in this API. `ticket_id` is `null` until the cron or a human links the PR.
+other state in this API. `ticket_id` is `null` until an import or a human links the PR.
 `comment_count` is how much has been said across GitHub's three comment feeds.
 `last_triage_session` is the full `Actor` of the session that last triaged the comments, or
 `null`, so the row can name it and offer to resume it. `last_pushed_at` is the newest
 committer date on the branch, which stands in for the push time GitHub no longer reports
 (see "Explaining PR diffs"); `null` until an import read the commits.
-`explain_diff_interval_minutes` is how often the explain-diffs cron checks the PR; `null`
-means off. `explanation` is `{head_sha, updated_at, session}` for the latest explanation, or
+`explanation` is `{head_sha, updated_at, session}` for the latest explanation, or
 `null`: `head_sha` is the commit it explains, so an explanation whose `head_sha` is not the
 PR's own is out of date, and `session` is the full `Actor` that wrote it (`null` once that
 session row is gone).
+
+A PR has no schedule of its own. Its ticket's `pr_triage` and `explain_diff` schedules
+decide when the clock triages and explains it (see "Scheduling automations per ticket"). A
+PR with no ticket is never triaged or explained by the clock.
 
 #### `GET /api/pull-requests`
 
@@ -1704,7 +2033,6 @@ curl -s http://localhost:8000/api/pull-requests
       "directory": "/home/me/code/avantos"
     },
     "last_pushed_at": "2026-09-17T08:52:10Z",
-    "explain_diff_interval_minutes": 15,
     "explanation": {
       "head_sha": "9f1c2ae6d3b74c0f8ab21d5e7c4a90b3d6e81f42",
       "updated_at": "2026-09-17T09:04:31.220Z",
@@ -1730,7 +2058,7 @@ Say which ticket a PR is work on, when the identifier match could not. Body: `ti
 The match only fires when a branch, title, or body names a ticket this app already holds,
 so a branch cut before its ticket existed arrives unlinked and stays that way until
 somebody finishes the job here. Linking writes one `field_change` entry on the ticket's
-timeline — the same entry the cron writes, only with your actor on it. Asking for the link
+timeline — the same entry an import writes, only with your actor on it. Asking for the link
 the PR already has writes nothing.
 
 Checks run `404` (no such PR) → `400` (unknown actor) → `400 {"detail": "unknown ticket"}`.
@@ -1738,22 +2066,6 @@ Checks run `404` (no such PR) → `400` (unknown actor) → `400 {"detail": "unk
 ```bash
 curl -s -X PATCH http://localhost:8000/api/pull-requests/2 -H 'Content-Type: application/json' \
   -d '{"ticket_id":1,"actor_session_id":"human"}'
-```
-
-#### `PUT /api/pull-requests/{id}/explain-diff`
-
-Set how often the explain-diffs cron checks this PR. Body: `interval_minutes` (required), a
-whole number `>= 1`, or `null` to turn it off. Returns `200` with the `PullRequestItem`.
-No actor is asked for and no timeline entry is written: this is a setting on how the
-tracker watches the PR, not a change to the ticket's work. Setting it also clears the last
-check, so the PR is due on the next tick.
-
-`404` when the PR does not exist; `422` when `interval_minutes` is missing, `0`, negative,
-or not a whole number.
-
-```bash
-curl -s -X PUT http://localhost:8000/api/pull-requests/2/explain-diff \
-  -H 'Content-Type: application/json' -d '{"interval_minutes":15}'
 ```
 
 #### `GET /api/pull-requests/{id}/explanation`
@@ -1771,7 +2083,7 @@ curl -s http://localhost:8000/api/pull-requests/2/explanation -o explanation.htm
 
 | Code | When | Body |
 |---|---|---|
-| `422` | Body fails validation (missing field; empty or whitespace-only `title`/`reason`/`body`/`status`; `status` over 100 chars; `null` on a non-nullable PATCH field; bad `priority`, `state`, `sort`, or `order`; `interval_minutes` below 1 or not a whole number). | `{"detail": [ ...pydantic errors... ]}` (a list) |
+| `422` | Body fails validation (missing field; empty or whitespace-only `title`/`reason`/`body`/`status`; `status` over 100 chars; `null` on a non-nullable PATCH field; bad `priority`, `state`, `sort`, or `order`; a `cron` on `PATCH /api/tickets/{id}/automations` that cannot be scheduled). | `{"detail": [ ...pydantic errors... ]}` (a list) |
 | `422` | `PUT /api/sessions/{id}` with a reserved id: `human` or `cron`. No session may claim either name. | `{"detail": "session_id 'cron' is reserved"}` (a string) |
 | `404` | Ticket id does not exist. | `{"detail": "Not Found: No Ticket matches the given query."}` (`DEBUG=True` form) |
 | `404` | Task id does not exist. | `{"detail": "Not Found: No Task matches the given query."}` (`DEBUG=True` form) |
@@ -1799,25 +2111,30 @@ task-tracking/
   backend/                      # Django 6 + django-ninja + SQLite, managed by uv
     manage.py
     .env.example                # copy to .env; every cron setting lives here
-    var/                        # gitignored: worker logs, triage analyses, diff explanations (CRON_WORK_DIR)
+    var/                        # gitignored: worker logs, triage analyses, diff explanations, rebase worktrees (CRON_WORK_DIR)
     config/settings.py, urls.py # api mounted at /api
     tracker/
-      models.py                 # Ticket, Tag, Status, Session, TimelineEntry, Task, TaskDependency,
-                                # TaskHistoryEntry, CronRun, Alert, TicketBrief, PullRequest,
+      models.py                 # Ticket, AutomationSchedule, Tag, Status, Session, TimelineEntry,
+                                # Task, TaskDependency, TaskHistoryEntry, CronRun, Alert,
+                                # TicketBrief, PullRequest,
                                 # DiffExplanation, PRComment, Requirement, RequirementCheck,
                                 # Question, QuestionAnswer
       schemas.py                # request/response schemas (the OpenAPI source of truth)
-      api/tickets.py, sessions.py, statuses.py, tasks.py, crons.py, alerts.py, pull_requests.py
+      api/tickets.py, sessions.py, statuses.py, tasks.py, crons.py, alerts.py, pull_requests.py,
+        automations.py (the global automations)
       services/actors.py, tags.py, names.py, tasks.py (DAG checks), changes.py,
         tickets.py, sessions.py, crons.py, briefs.py, pull_requests.py, triage.py,
-        diff_explanations.py, automations.py (the per-ticket switches),
-        ticket_checks.py (requirements, questions and the sessions asked about them)
-      integrations/             # the wire: linear.py, github.py, claude_runner.py, processes.py
+        diff_explanations.py, automations.py (the per-ticket schedules and what is due),
+        ticket_checks.py (requirements, questions and the sessions asked about them),
+        global_automations.py (the global schedules), rebase_prs.py (the nightly rebase)
+      integrations/             # the wire: linear.py, github.py, git.py, claude_runner.py, processes.py
       management/commands/run_cron.py
       migrations/               # 0007 seeds the ten built-in statuses; 0016 adds the cron models;
                                 # 0017 adds run kinds, PR last push and diff explanations;
                                 # 0020 adds the per-ticket automation switches;
-                                # 0024 adds requirements, questions and their history
+                                # 0024 adds requirements, questions and their history;
+                                # 0025 replaces the switches and the PR explain interval with
+                                # per-ticket schedules, and renames the run kinds
       tests/                    # pytest, HTTP through ninja's TestClient
   frontend/                     # Vite + React 19 + TypeScript + Tailwind + shadcn, managed by pnpm
     openapi.json                # exported from the backend by make gen-api (gitignored)
@@ -1831,7 +2148,7 @@ task-tracking/
                                 # PullRequestCommits, TicketAutomations, AutomationCheckboxes,
                                 # ImportTicket, TicketRequirements, TicketQuestions,
                                 # TicketCheckRun (their run button and meta line), RunStatus
-      components/crons/         # RunCronsButton
+      components/crons/         # ImportButton
       components/sessions/      # ResumeSessionButton
       pages/                    # TicketListPage, TicketDetailPage, SessionsPage, AlertsPage
       test/                     # Vitest setup, MSW server and handlers

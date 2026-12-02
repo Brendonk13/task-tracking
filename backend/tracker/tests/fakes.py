@@ -10,7 +10,9 @@ Fixture provenance (``tracker/tests/fixtures``):
   comment endpoints of PR 9964), trimmed to a few items. The ``commits`` arrays on
   ``pr_list.json`` and ``pr_view_merged.json`` were added by hand afterwards, in the
   shape ``gh pr view --json commits`` prints, when the import started asking for them;
-  each PR's last commit is its ``headRefOid``.
+  each PR's last commit is its ``headRefOid``. ``isDraft`` and ``baseRefName`` on
+  ``pr_list.json`` were added the same way (none of those PRs is a draft, and all
+  target ``main``) when the nightly rebase started asking for them.
 * ``claude/structured_output_probe.json`` and ``claude/triage_real_capture.json`` — real
   ``claude -p --output-format json --json-schema`` stdout. The probe fixes the key the
   structured object lands in (``structured_output``); the capture is one real

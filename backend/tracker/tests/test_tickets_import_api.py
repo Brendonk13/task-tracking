@@ -1,31 +1,31 @@
 """``POST /tickets/import``: a person names Linear issues by URL and they become tickets.
 
-The cron only sweeps the open issues assigned to one person, so this is the way in for
-everything else. Linear is faked
+The header's import only reads the open issues assigned to one person, so this is the
+way in for everything else. Linear is faked
 at its HTTP boundary (``linear_transport``), so the query and the parsing run for real.
 """
 
-import copy
-
 import httpx
 import pytest
+from freezegun import freeze_time
 
+from tracker import models
 from tracker.tests import fakes
-from tracker.tests.conftest import register_session, run_cron
+from tracker.tests.conftest import register_session
 from tracker.tests.fakes import fixture_json
-from tracker.tests.test_crons_briefs import briefed_identifiers
+from tracker.tests.test_automation_schedules import FIRST_SLOT, NOW, next_run_at
+from tracker.tests.test_automations_on_demand import ran
 
 pytestmark = pytest.mark.django_db
 
 CON9 = fixture_json("linear/issue_con9.json")["data"]["issue"]
 
 
-ALL_ON = {"ticket_brief": True, "pr_triage": True, "explain_diff": True}
-
-NOBODY_ASSIGNED = {
-    "data": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+OFF = {
+    "pr_triage": {"enabled": False, "cron": "*/10 * * * *", "next_runs": []},
+    "explain_diff": {"enabled": False, "cron": "0 * * * *", "next_runs": []},
 }
-"""What the cron's own sweep is served when a test wants it to bring nothing in."""
+"""Every schedule of a ticket nobody has switched anything on for."""
 
 
 def import_urls(client, *urls, **body):
@@ -34,11 +34,9 @@ def import_urls(client, *urls, **body):
     return response.json()
 
 
-def con9_in_todo() -> dict:
-    """CON-9 as Linear would answer it from the Todo column, where the cron briefs."""
-    payload = copy.deepcopy(fixture_json("linear/issue_con9.json"))
-    payload["data"]["issue"]["state"] = {"name": "Todo", "type": "unstarted"}
-    return payload
+def brief_on_demand(client, ticket_id: int) -> dict:
+    """Press the ticket's brief button and do the run its worker would do."""
+    return ran(client, ticket_id, "ticket_brief")
 
 
 def test_a_started_issue_is_imported_with_its_values_tags_and_a_new_ticket_alert(
@@ -46,9 +44,8 @@ def test_a_started_issue_is_imported_with_its_values_tags_and_a_new_ticket_alert
 ):
     """A person asked for the issue, so it comes in — with the Linear column it is in.
 
-    The column is stored the same way the cron stores it, because it is what decides
-    whether the ticket is briefed and whether the list hides it as backlog, however the
-    ticket arrived.
+    The column is stored the same way the header's import stores it, because it is what
+    decides whether the list hides the ticket as backlog, however the ticket arrived.
     """
     linear_transport.serve("linear/issue_con9.json")
 
@@ -208,13 +205,16 @@ def test_linear_failing_part_way_takes_back_the_urls_already_imported(
     assert client.get("/alerts").json() == []
 
 
-def test_an_imported_ticket_is_born_with_the_switches_named_and_says_who_set_them(
+@freeze_time(NOW)
+def test_an_imported_ticket_is_born_with_the_schedules_named_on_and_says_who_set_them(
     client, cron_settings, linear_transport
 ):
-    """A switch left out stays on; one that is off is on the timeline from the start.
+    """A schedule named on is switched on at its default; one left out stays off.
 
     The import itself writes no timeline entry, so the only entries on a newborn ticket
-    are the switches a person chose for it: the answer to "why was this never briefed?"
+    are the schedules a person turned on for it, each naming the expression it fires
+    on: the answer to "why is this ticket being triaged every ten minutes?". It is
+    4:57 PM Eastern, so both schedules next fire at 5:00.
     """
     linear_transport.serve("linear/issue_con9.json")
     session = register_session(client)
@@ -222,71 +222,108 @@ def test_an_imported_ticket_is_born_with_the_switches_named_and_says_who_set_the
     [result] = import_urls(
         client,
         CON9["url"],
-        automations={"ticket_brief": False, "explain_diff": False, "pr_triage": True},
+        automations={"pr_triage": True, "explain_diff": True},
         actor_session_id=session["session_id"],
     )
 
     assert result["outcome"] == "imported"
     ticket = client.get(f"/tickets/{result['ticket_id']}").json()
-    assert ticket["automations"] == {**ALL_ON, "ticket_brief": False, "explain_diff": False}
+    assert ticket["automations"] == {
+        "pr_triage": {
+            "enabled": True,
+            "cron": "*/10 * * * *",
+            "next_runs": [
+                "2026-12-01T22:00:00Z",
+                "2026-12-01T22:10:00Z",
+                "2026-12-01T22:20:00Z",
+            ],
+        },
+        "explain_diff": {
+            "enabled": True,
+            "cron": "0 * * * *",
+            "next_runs": [
+                "2026-12-01T22:00:00Z",
+                "2026-12-01T23:00:00Z",
+                "2026-12-02T00:00:00Z",
+            ],
+        },
+    }
+    name = session["name"]
     assert [(e["kind"], e["actor"]["name"], e["body"]) for e in ticket["timeline"]] == [
-        ("field_change", session["name"], f"{session['name']} turned off ticket briefs"),
-        ("field_change", session["name"], f"{session['name']} turned off diff explanations"),
+        ("field_change", name, f"{name} turned on PR comment triage (*/10 * * * *)"),
+        ("field_change", name, f"{name} turned on diff explanations (0 * * * *)"),
     ]
     [row] = client.get("/tickets").json()
     assert row["automations"] == ticket["automations"]
 
 
-def test_an_import_that_names_no_switch_makes_a_ticket_with_everything_on(
-    client, cron_settings, linear_transport
+@pytest.mark.parametrize("automations", [{}, {"explain_diff": False}])
+def test_an_import_that_turns_nothing_on_makes_a_ticket_with_every_schedule_off(
+    client, cron_settings, linear_transport, automations
 ):
-    """``automations`` is optional, and empty means the same as leaving it out."""
+    """``automations`` is optional; empty, or naming a schedule off, changes nothing.
+
+    Off is what every new ticket already is, so asking for it is not a change and
+    writes no timeline entry — nor does it need an actor, since nothing was set.
+    """
     linear_transport.serve("linear/issue_con9.json")
 
-    [result] = import_urls(client, CON9["url"], automations={})
+    [result] = import_urls(
+        client, CON9["url"], automations=automations, actor_session_id="human"
+    )
 
     ticket = client.get(f"/tickets/{result['ticket_id']}").json()
-    assert ticket["automations"] == ALL_ON
+    assert ticket["automations"] == OFF
     assert ticket["timeline"] == []
 
 
-def test_a_ticket_imported_with_briefs_off_is_never_offered_to_the_brief_step(
-    client, cron_settings, fake_processes, linear_transport
+@pytest.mark.parametrize(
+    ("automations", "tick_status"),
+    [({"pr_triage": True}, 202), ({}, 204)],
+    ids=["triage-on", "nothing-on"],
+)
+def test_a_schedule_switched_on_at_import_is_due_at_its_first_slot(
+    client, cron_settings, fake_processes, linear_transport, automations, tick_status
 ):
-    """The reason the switches ride on the import: no pass may see the ticket unswitched.
+    """The point of naming a schedule at import: the clock picks the ticket up by itself.
 
-    CON-9 arrives in Todo with no brief, which is exactly what the brief step looks for,
-    and the pass after the import still starts no session. Switched on, the same ticket
-    is briefed by the next pass, so it was the switch that held the first one back.
+    Imported at 4:57 PM Eastern with triage on, the ticket's triage waits for 5:00 —
+    not a run this minute — and the tick just after 5:00 starts a scheduled run for it.
+    Imported without, there is nothing on the ticket for the tick to find, so the same
+    tick answers 204 and records nothing.
     """
-    linear_transport.serve_payloads(con9_in_todo(), NOBODY_ASSIGNED)
-    fake_processes.on("claude", stdout=fakes.claude_result())
+    linear_transport.serve("linear/issue_con9.json")
 
-    [result] = import_urls(
-        client, CON9["url"], automations={"ticket_brief": False}, actor_session_id="human"
-    )
-    run_cron(client)
+    with freeze_time(NOW):
+        [result] = import_urls(
+            client, CON9["url"], automations=automations, actor_session_id="human"
+        )
+    with freeze_time("2026-12-01 21:59:03"):
+        assert client.post("/crons/tick").status_code == 204
 
-    assert briefed_identifiers(fake_processes) == []
+    with freeze_time(FIRST_SLOT):
+        response = client.post("/crons/tick")
 
-    switched_on = client.patch(
-        f"/tickets/{result['ticket_id']}/automations",
-        json={"ticket_brief": True, "actor_session_id": "human"},
-    )
-    assert switched_on.status_code == 200, switched_on.content
-    run_cron(client)
-
-    assert briefed_identifiers(fake_processes) == ["CON-9"]
+    assert response.status_code == tick_status, response.content
+    if automations:
+        assert next_run_at(result["ticket_id"], "pr_triage") == "2026-12-01T22:00:00+00:00"
+        assert response.json()["kind"] == "scheduled"
+        assert len(fake_processes.popen_calls) == 1
+    else:
+        assert models.AutomationSchedule.objects.filter(ticket_id=result["ticket_id"]).count() == 0
+        assert models.CronRun.objects.count() == 0
+        assert fake_processes.popen_calls == []
 
 
 @pytest.mark.parametrize("already", ["exists", "adopted"])
-def test_a_ticket_that_was_already_here_keeps_the_switches_it_has(
+def test_a_ticket_that_was_already_here_keeps_the_schedules_it_has(
     client, cron_settings, linear_transport, already
 ):
     """The switches are for a ticket this call creates, not one it merely found.
 
-    Somebody may have set an existing ticket's switches on purpose, so an import that
-    names others changes nothing on it and adds nothing to its timeline.
+    Somebody may have set an existing ticket's schedules on purpose — here explanations
+    every morning at nine — so an import that names others changes nothing on it and
+    adds nothing to its timeline.
     """
     linear_transport.serve("linear/issue_con9.json")
     if already == "exists":
@@ -301,29 +338,35 @@ def test_a_ticket_that_was_already_here_keeps_the_switches_it_has(
         ticket_id = created.json()["id"]
     kept = client.patch(
         f"/tickets/{ticket_id}/automations",
-        json={"pr_triage": False, "actor_session_id": "human"},
-    ).json()
+        json={
+            "explain_diff": {"enabled": True, "cron": "0 9 * * *"},
+            "actor_session_id": "human",
+        },
+    )
+    assert kept.status_code == 200, kept.content
 
     [result] = import_urls(
         client,
         CON9["url"],
-        automations={"pr_triage": True, "ticket_brief": False},
+        automations={"pr_triage": True, "explain_diff": False},
         actor_session_id="human",
     )
 
     assert (result["outcome"], result["ticket_id"]) == (already, ticket_id)
     after = client.get(f"/tickets/{ticket_id}").json()
-    assert after["automations"] == {**ALL_ON, "pr_triage": False}
-    assert after["timeline"] == kept["timeline"]
+    assert after["automations"] == kept.json()["automations"]
+    assert after["automations"]["pr_triage"]["enabled"] is False
+    assert after["automations"]["explain_diff"]["cron"] == "0 9 * * *"
+    assert after["timeline"] == kept.json()["timeline"]
 
 
 @pytest.mark.parametrize(
     "body, status",
     [
-        ({"automations": {"ticket_brief": False}}, 422),
-        ({"automations": {"ticket_brief": None}, "actor_session_id": "human"}, 422),
-        ({"automations": {"ticket_brief": "sometimes"}, "actor_session_id": "human"}, 422),
-        ({"automations": {"ticket_brief": False}, "actor_session_id": "nobody"}, 400),
+        ({"automations": {"pr_triage": True}}, 422),
+        ({"automations": {"pr_triage": None}, "actor_session_id": "human"}, 422),
+        ({"automations": {"pr_triage": "sometimes"}, "actor_session_id": "human"}, 422),
+        ({"automations": {"pr_triage": True}, "actor_session_id": "nobody"}, 400),
     ],
     ids=["no-actor", "null", "not-a-boolean", "unknown-actor"],
 )
@@ -340,23 +383,48 @@ def test_switches_on_an_import_are_true_or_false_and_name_a_known_actor(
     assert client.get("/tickets").json() == []
 
 
+def test_a_brief_named_at_import_is_ignored_and_switches_nothing_on(
+    client, cron_settings, fake_processes, linear_transport
+):
+    """A brief has no schedule, so there is no switch for it to be born with.
+
+    The key is not refused: like any key the schema does not know, it is dropped, so a
+    client still sending the old ``ticket_brief`` gets its ticket imported. What must
+    not happen is that it reads as asking for anything — no schedule is switched on, no
+    timeline entry claims one was, and no brief session is started.
+    """
+    linear_transport.serve("linear/issue_con9.json")
+
+    [result] = import_urls(
+        client, CON9["url"], automations={"ticket_brief": True}, actor_session_id="human"
+    )
+
+    assert result["outcome"] == "imported"
+    ticket = client.get(f"/tickets/{result['ticket_id']}").json()
+    assert ticket["automations"] == OFF
+    assert ticket["timeline"] == []
+    assert not models.AutomationSchedule.objects.exists()
+    assert fake_processes.calls_to("claude") == []
+    assert fake_processes.popen_calls == []
+
+
 def test_a_ticket_imported_with_a_working_directory_is_briefed_there(
     client, cron_settings, fake_processes, linear_transport, tmp_path
 ):
     """The directory a person chose is where the ticket's session actually runs.
 
     It is stored on the ticket, shown on its page, and — the point of choosing it —
-    the brief the next pass starts is run in it rather than in the configured checkout,
-    with the session row saying so. Choosing a directory is not an edit to an existing
-    ticket, so nothing is written to the timeline for it.
+    the brief a person then asks for is run in it rather than in the configured
+    checkout, with the session row saying so. Choosing a directory is not an edit to an
+    existing ticket, so nothing is written to the timeline for it.
     """
     worktree = tmp_path / "1_lint"
     worktree.mkdir()
-    linear_transport.serve_payloads(con9_in_todo(), NOBODY_ASSIGNED)
+    linear_transport.serve("linear/issue_con9.json")
     fake_processes.on("claude", stdout=fakes.claude_result())
 
     [result] = import_urls(client, CON9["url"], working_directory=f"{worktree}/")
-    run_cron(client)
+    brief_on_demand(client, result["ticket_id"])
 
     ticket = client.get(f"/tickets/{result['ticket_id']}").json()
     assert ticket["working_directory"] == str(worktree)
@@ -371,12 +439,12 @@ def test_a_ticket_imported_with_a_working_directory_is_briefed_there(
 def test_a_ticket_imported_with_no_working_directory_is_briefed_in_the_default_checkout(
     client, cron_settings, fake_processes, linear_transport, named
 ):
-    """Left out, null or blank all mean "nobody chose", which is how the cron imports."""
-    linear_transport.serve_payloads(con9_in_todo(), NOBODY_ASSIGNED)
+    """Left out, null or blank all mean "nobody chose", which is how the header's import works."""
+    linear_transport.serve("linear/issue_con9.json")
     fake_processes.on("claude", stdout=fakes.claude_result())
 
     [result] = import_urls(client, CON9["url"], **named)
-    run_cron(client)
+    brief_on_demand(client, result["ticket_id"])
 
     ticket = client.get(f"/tickets/{result['ticket_id']}").json()
     assert ticket["working_directory"] == ""
@@ -390,12 +458,12 @@ def test_a_working_directory_that_has_since_been_removed_falls_back_to_the_defau
     """A worktree deleted after the import does not strand the ticket's sessions."""
     worktree = tmp_path / "88_abcd"
     worktree.mkdir()
-    linear_transport.serve_payloads(con9_in_todo(), NOBODY_ASSIGNED)
+    linear_transport.serve("linear/issue_con9.json")
     fake_processes.on("claude", stdout=fakes.claude_result())
 
-    import_urls(client, CON9["url"], working_directory=str(worktree))
+    [result] = import_urls(client, CON9["url"], working_directory=str(worktree))
     worktree.rmdir()
-    run_cron(client)
+    brief_on_demand(client, result["ticket_id"])
 
     [call] = fake_processes.calls_to("claude")
     assert call.cwd == cron_settings.REPO_DIRS["mosaic-avantos/avantos"]

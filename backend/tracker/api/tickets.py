@@ -49,8 +49,10 @@ class SortOrder(str, Enum):
 
 
 def _tickets():
-    """Base queryset for every ticket response: no per-row status/tag queries."""
-    return models.Ticket.objects.select_related("status").prefetch_related("tags")
+    """Base queryset for every ticket response: no per-row status/tag/schedule queries."""
+    return models.Ticket.objects.select_related("status").prefetch_related(
+        "tags", "automation_schedules"
+    )
 
 
 def _detail(ticket_id: int) -> models.Ticket:
@@ -115,12 +117,20 @@ def _ticket_and_actor(ticket_id: int, actor_session_id: str) -> tuple[models.Tic
 def _automation_switches(
     payload: schemas.TicketAutomationSwitches | None,
 ) -> dict[models.Automation, bool]:
-    """The switches a request named, keyed by automation; the ones left out are absent."""
+    """The switches an import named, keyed by automation; the ones left out are absent."""
     if payload is None:
         return {}
     return {
         models.Automation(key): value
-        for key, value in payload.dict(
+        for key, value in payload.dict(exclude_unset=True).items()
+    }
+
+
+def _schedule_changes(payload: schemas.TicketAutomationsIn) -> dict[models.Automation, dict]:
+    """What a request asked to change about each schedule; anything left out is absent."""
+    return {
+        models.Automation(key): change
+        for key, change in payload.dict(
             exclude_unset=True, exclude={"actor_session_id"}
         ).items()
     }
@@ -157,18 +167,18 @@ def create_ticket(request, payload: schemas.TicketCreate):
 def import_tickets(request, payload: schemas.TicketImportIn):
     """Import the Linear issues these URLs point at, whatever state they are in.
 
-    The cron only sweeps open issues assigned to one person, so this is how a finished
-    issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
+    The header's import only reads open issues assigned to one person, so this is how a
+    finished issue — or one assigned to someone else — becomes a ticket. Each URL gets its own answer, in the
     order given: ``imported``, ``adopted`` (a hand-raised ticket gained its Linear
     link), ``exists``, ``invalid_url`` or ``not_found``. A URL given twice is answered
     once. When Linear itself cannot be reached no URL is to blame, so the whole call
     answers 502, and the transaction takes back what earlier URLs had imported: a
     caller who sees an error can send the same list again.
 
-    ``automations`` sets the switches a ticket this call creates is born with, in the
-    same transaction, so the cron cannot brief a ticket in the gap before a person
-    reaches its page. Each switch that is off is a timeline entry by the named actor.
-    A ticket that was ``adopted`` or already ``exists`` keeps the switches it has.
+    ``automations`` switches schedules on for a ticket this call creates, each at its
+    default expression, in the same transaction. Each one switched on is a timeline
+    entry by the named actor. A ticket that was ``adopted`` or already ``exists``
+    keeps the schedules it has.
 
     ``working_directory`` is the checkout a ticket this call creates runs its sessions
     in (see ``services.sessions.directory_for``). It must be a directory on this
@@ -257,9 +267,9 @@ def list_tickets(
 
     ``backlog`` is about the column the ticket's Linear issue sits in: ``false`` hides
     the tickets whose issue is in Linear's backlog, ``true`` shows only those, and
-    leaving it out shows everything. The cron imports the backlog so a move to Todo is
-    noticed, but a backlog ticket is not work anybody should pick up yet, so the list
-    page asks for ``false`` by default. A ticket that never came from Linear has no
+    leaving it out shows everything. An import takes the backlog too, but a backlog
+    ticket is not work anybody should pick up yet, so the list page asks for ``false``
+    by default. A ticket that never came from Linear has no
     column, so it is never backlog.
     """
     queryset = _tickets()
@@ -317,17 +327,21 @@ def set_needs_human_eyes(request, ticket_id: int, payload: schemas.NeedsHumanEye
 
 @router.patch("/{int:ticket_id}/automations", response=schemas.TicketDetail)
 def set_automations(request, ticket_id: int, payload: schemas.TicketAutomationsIn):
-    """Switch what the cron does to this ticket on its own, one key per automation.
+    """Set when each automation runs on this ticket by itself, one key per automation.
 
-    Every automation is on until it is switched off here. Off is read by the cron's own
-    steps (``services.automations``): the ticket is passed over for that one job and
-    everything else about it carries on. It is a ticket write like any other — it names
-    its actor, and each switch that moved is a timeline entry — so "why was this never
-    triaged?" has an answer on the ticket itself.
+    Each key takes an ``enabled`` and/or a ``cron``; whatever is left out is left as it
+    is. Every schedule is off until it is turned on here. The answer's ``automations``
+    carries the next three times each schedule will fire, worked out from now: turning
+    one on, or changing its expression, makes it wait for its next slot rather than
+    run this minute.
+
+    A ``cron`` that cannot be scheduled answers 422 with the reason. It is a ticket
+    write like any other — it names its actor, and each thing that moved is a timeline
+    entry — so "why was this never triaged?" has an answer on the ticket itself.
     """
     ticket, actor = _ticket_and_actor(ticket_id, payload.actor_session_id)
-    automations.switch(
-        ticket, _automation_switches(payload), payload.actor_session_id, actor["name"]
+    automations.configure(
+        ticket, _schedule_changes(payload), payload.actor_session_id, actor["name"]
     )
     return _detail(ticket.id)
 
@@ -337,21 +351,22 @@ def set_automations(request, ticket_id: int, payload: schemas.TicketAutomationsI
     response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
 )
 def run_automation(request, ticket_id: int, automation: models.Automation):
-    """Run one automation on this ticket now, instead of waiting for the cron to.
+    """Run one automation on this ticket now, instead of waiting for its schedule.
 
     202 when this call started the run, 200 when one was already going for this ticket
     and automation and the call joined it; either way the answer is the ticket, whose
     ``automation_runs`` shows the run in flight. The work is done by a detached worker
     (``services.on_demand``), so a caller follows it by re-reading the ticket.
 
-    The ticket's switch for the automation is not consulted — it is for what the cron
-    does unasked. What is run, per automation:
+    The ticket's schedule for the automation is not consulted — it is for what the
+    clock does unasked. What is run, per automation:
 
-    * ``ticket_brief``: a fresh brief, replacing the one the ticket has.
-    * ``pr_triage``: a triage of each open pull request with a comment nobody answered,
-      after re-reading its comments from GitHub.
+    * ``ticket_brief``: a fresh brief, replacing the one the ticket has. This is the
+      only way a brief is written; it has no schedule.
+    * ``pr_triage``: a triage of each open pull request with a comment no triage has
+      judged and nobody answered, after re-reading its comments from GitHub.
     * ``explain_diff``: a fresh explanation of each open pull request, whether or not
-      it has an interval and whether or not its head has moved.
+      its head has moved since the last one.
 
     400, with the reason as ``detail``, when there is nothing the run could work on: a
     brief for a ticket with no Linear issue, a triage or an explanation for a ticket
@@ -359,7 +374,7 @@ def run_automation(request, ticket_id: int, automation: models.Automation):
 
     Like a commit range asked for by hand, this is a request to the tracker rather than
     a fact about the work, so no actor is named and no timeline entry is written; what
-    the run decides is written by its own session, as when the cron starts it.
+    the run decides is written by its own session, as when the clock starts it.
     """
     ticket = get_object_or_404(models.Ticket, id=ticket_id)
     reason = on_demand.refusal(ticket, automation)

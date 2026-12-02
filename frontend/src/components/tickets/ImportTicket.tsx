@@ -1,11 +1,7 @@
 import { useId, useState } from "react"
 import { Download } from "lucide-react"
 import { Link } from "react-router-dom"
-import {
-  useImportTicket,
-  type TicketAutomations,
-  type TicketImportResult,
-} from "@/api/hooks/tickets"
+import { useImportTicket, type TicketImportResult } from "@/api/hooks/tickets"
 import { useWorktrees, type Worktrees } from "@/api/hooks/worktrees"
 import { AutomationCheckboxes } from "@/components/tickets/AutomationCheckboxes"
 import { Button } from "@/components/ui/button"
@@ -18,9 +14,10 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover"
+import type { ScheduledAutomation } from "@/lib/automations"
 
-/** A new ticket is born with every automation on; the form starts from the same place. */
-const ALL_ON: TicketAutomations = { ticket_brief: true, pr_triage: true, explain_diff: true }
+/** A new ticket is born with every schedule off; the form starts from the same place. */
+const ALL_OFF: Record<ScheduledAutomation, boolean> = { pr_triage: false, explain_diff: false }
 
 /** What the backend answered for the URL, in words, with a way to the ticket when there is one. */
 function ImportOutcome({ result }: { result: TicketImportResult }) {
@@ -44,7 +41,7 @@ function ImportOutcome({ result }: { result: TicketImportResult }) {
       </p>
     )
   }
-  // `adopted` and `exists`: the ticket was here before this form, with switches somebody may
+  // `adopted` and `exists`: the ticket was here before this form, with schedules somebody may
   // have set on purpose, so neither the checkboxes nor the directory above were applied to it.
   return (
     <p role="status" className="text-sm">
@@ -134,9 +131,9 @@ function WorkingDirectoryField({
 }
 
 /**
- * Imports one Linear issue by URL, with the automation switches and working directory chosen
- * before it exists. The choice travels with the import, so an unticked automation never gets a
- * turn at the ticket and no session runs it in the wrong checkout.
+ * Imports one Linear issue by URL, with the schedules to switch on and the working directory
+ * chosen before it exists. The choice travels with the import, so a ticket somebody is about
+ * to work on is triaged from its first minute, and no session runs in the wrong checkout.
  */
 export function ImportTicket() {
   const importTicket = useImportTicket()
@@ -145,7 +142,7 @@ export function ImportTicket() {
   // opening looks again, so a worktree made since the last one is offered.
   const worktrees = useWorktrees({ enabled: open })
   const [url, setUrl] = useState("")
-  const [automations, setAutomations] = useState<TicketAutomations>(ALL_ON)
+  const [automations, setAutomations] = useState(ALL_OFF)
   // null = untouched, so the field follows the backend's default directory once it arrives.
   const [directory, setDirectory] = useState<string | null>(null)
   const urlId = useId()
@@ -163,7 +160,7 @@ export function ImportTicket() {
           // person most likely wants to fix the URL they typed, not type it again.
           if (result.outcome !== "imported") return
           setUrl("")
-          setAutomations(ALL_ON)
+          setAutomations(ALL_OFF)
           setDirectory(null)
         },
       },
@@ -210,8 +207,8 @@ export function ImportTicket() {
           <fieldset className="flex flex-col gap-2">
             <legend className="pb-1 text-sm font-medium">Automations</legend>
             <p className="text-sm text-muted-foreground">
-              What the cron will do to the new ticket on its own. Uncheck one to exclude the
-              ticket from it.
+              Tick one to start the new ticket with it on a schedule, at its default time.
+              Every schedule is off otherwise, and can be set on the ticket's page later.
             </p>
             <AutomationCheckboxes
               value={automations}

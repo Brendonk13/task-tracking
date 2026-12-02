@@ -1,7 +1,8 @@
 """Turning a Linear issue into a ticket, whoever asked for it.
 
-Two callers bring issues here: the cron, which sweeps every open issue every pass, and a
-person who pastes a list of Linear URLs into ``POST /tickets/import``. Both mean the same
+Two callers bring issues here: the header's import, which reads every open issue
+assigned to one person, and a person who pastes a list of Linear URLs into
+``POST /tickets/import``. Both mean the same
 thing by "import", so the rules live once: an issue we already track is left alone, an
 issue a human raised by hand is adopted, and anything else is born as a new ticket.
 """
@@ -88,10 +89,10 @@ class Importer:
         everything the human wrote, which they may have worded that way on purpose.
         An issue that already has a ticket is left alone, with one exception: the
         column it sits in on Linear. That is Linear's fact rather than anything a human
-        wrote here, and it is what decides whether the cron briefs the ticket, so an
-        issue moved from Backlog to Todo has to be noticed on the next pass. It is
+        wrote here, and it is what the list page hides the backlog by, so an issue
+        moved from Backlog to Todo has to be noticed on the next import. It is
         written only when it differs from what we hold — re-saving identical values
-        would move ``updated_at`` and make every pass look like a change — and, like the
+        would move ``updated_at`` and make every import look like a change — and, like the
         import itself, without a timeline entry: the history of the column is Linear's.
         """
         if issue.id in self._known:
@@ -154,16 +155,15 @@ def import_urls(
     """Import the issues a person pasted as Linear URLs, one result per distinct URL.
 
     Each URL is answered on its own, so one typo does not cost the rest of the list.
-    The cron's rule — open issues assigned to one person — does not apply: a person who
+    The header import's rule — open issues assigned to one person — does not apply: a person who
     names an issue wants it, whatever state it is in and whoever it is assigned to. A URL pasted twice is one request, so it is answered once.
     A Linear outage is not any one URL's fault, so ``LinearError`` is left to the
     caller rather than written against whichever URL happened to be asked first.
 
-    ``switches`` are the automation switches a ticket this call creates is born with,
-    set by ``actor`` (an ``Actor`` view). They are for new tickets only: one that was
-    adopted or already existed has switches somebody may have set on purpose, and a
-    form that defaults to "all on" must not quietly turn them back on. The caller holds
-    the transaction, so the cron never sees the ticket before its switches.
+    ``switches`` say which schedules a ticket this call creates is born with turned
+    on, each at its default expression, set by ``actor`` (an ``Actor`` view). They are
+    for new tickets only: one that was adopted or already existed has schedules
+    somebody may have set on purpose, and an import form must not quietly change them.
 
     ``working_directory`` is the checkout those new tickets run their sessions in,
     already checked by the caller; blank leaves them on the configured default.
@@ -187,11 +187,11 @@ def import_urls(
             issue, working_directory=working_directory
         )
         if outcome == IMPORTED and switches:
-            # Through ``switch`` rather than straight onto the row, so a switch that is
-            # off from birth says who turned it off on the ticket's own timeline.
-            automations.switch(
+            # Through ``configure`` rather than straight onto the row, so a schedule
+            # that is on from birth says who turned it on on the ticket's own timeline.
+            automations.configure(
                 models.Ticket.objects.get(id=ticket_id),
-                switches,
+                {automation: {"enabled": on} for automation, on in switches.items()},
                 actor["session_id"],
                 actor["name"],
             )

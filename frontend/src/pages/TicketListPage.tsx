@@ -7,7 +7,7 @@ import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
 import { Badge } from "@/components/ui/badge"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
-import { automationsOff } from "@/lib/automations"
+import { automationsOn } from "@/lib/automations"
 import { formatRelativeTime } from "@/lib/time"
 import { cn } from "@/lib/utils"
 
@@ -23,17 +23,16 @@ function isSortField(value: string | null): value is SortField {
   return sortOptions.some((option) => option.value === value)
 }
 
-/** Marks a card the cron partly skips; everything on shows nothing. */
-function AutomationsOffBadge({ automations }: { automations: TicketAutomations }) {
-  const off = automationsOff(automations)
-  if (off.length === 0) return null
+/**
+ * Marks a card with a schedule switched on, naming which on hover. Every schedule starts off,
+ * so a ticket with none on is the ordinary case and shows nothing.
+ */
+function ScheduledBadge({ automations }: { automations: TicketAutomations }) {
+  const on = automationsOn(automations)
+  if (on.length === 0) return null
   return (
-    <Badge
-      variant="outline"
-      title={`Off: ${off.join(", ")}`}
-      className="font-normal text-muted-foreground"
-    >
-      automations off
+    <Badge variant="secondary" title={`On: ${on.join(", ")}`} className="font-normal">
+      scheduled
     </Badge>
   )
 }
@@ -44,7 +43,7 @@ export function TicketListPage() {
 
   const statuses = searchParams.getAll("status")
   const needsHumanEyes = searchParams.get("needs_human_eyes") === "true"
-  // The cron imports Linear's backlog so a move to Todo gets noticed, but nobody should
+  // An import takes Linear's backlog too, so a move to Todo gets noticed, but nobody should
   // pick a backlog ticket up yet, so the list leaves them out unless asked. The URL keeps
   // the opt-in rather than the filter, so a bare link shows the default view.
   const showBacklog = searchParams.get("show_backlog") === "true"
@@ -185,7 +184,7 @@ export function TicketListPage() {
                     <PriorityBadge priority={ticket.priority} />
                     <StatusChip status={ticket.status} />
                     {ticket.project !== null && <Badge variant="outline">{ticket.project}</Badge>}
-                    <AutomationsOffBadge automations={ticket.automations} />
+                    <ScheduledBadge automations={ticket.automations} />
                     <span className="text-xs text-muted-foreground">
                       updated{" "}
                       <time dateTime={ticket.updated_at}>

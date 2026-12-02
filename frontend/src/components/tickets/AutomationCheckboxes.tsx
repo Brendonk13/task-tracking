@@ -1,56 +1,74 @@
 import { useId, type ReactNode } from "react"
-import type { TicketAutomations } from "@/api/hooks/tickets"
 import { Checkbox } from "@/components/ui/checkbox"
-import { AUTOMATION_KEYS, AUTOMATIONS, type Automation } from "@/lib/automations"
+import { AUTOMATIONS, SCHEDULED_AUTOMATION_KEYS, type ScheduledAutomation } from "@/lib/automations"
 
-interface AutomationCheckboxesProps {
-  value: TicketAutomations
-  onChange: (key: Automation, checked: boolean) => void
+interface AutomationCheckboxProps {
+  automation: ScheduledAutomation
+  checked: boolean
+  onChange: (checked: boolean) => void
   disabled?: boolean
-  /** Anything a caller wants under one automation's description; the ticket page's run controls. */
-  renderExtra?: (key: Automation) => ReactNode
+  /** Anything a caller wants under the description; the ticket page's schedule and run controls. */
+  children?: ReactNode
 }
 
 /**
- * One checkbox per cron automation, checked meaning on. It holds no state and sends nothing:
- * the ticket page saves each change as it is made, and the import form keeps them until the
- * ticket is created, so both hand in the value and hear about each click.
+ * One schedule's checkbox, checked meaning on, labelled by the automation and described by
+ * what it does. It holds no state and sends nothing, so the ticket page (which saves each
+ * click) and the import form (which keeps them until the ticket is made) can both use it.
  */
-export function AutomationCheckboxes({
-  value,
+export function AutomationCheckbox({
+  automation,
+  checked,
   onChange,
   disabled,
-  renderExtra,
-}: AutomationCheckboxesProps) {
-  const baseId = useId()
+  children,
+}: AutomationCheckboxProps) {
+  const id = useId()
+  const descriptionId = `${id}-description`
 
   return (
+    <div className="flex items-start gap-2 text-sm">
+      <Checkbox
+        id={id}
+        className="mt-0.5"
+        checked={checked}
+        disabled={disabled}
+        aria-describedby={descriptionId}
+        onCheckedChange={(value) => onChange(value === true)}
+      />
+      <div className="flex min-w-0 flex-col">
+        <label htmlFor={id} className="cursor-pointer font-medium select-none">
+          {AUTOMATIONS[automation].label}
+        </label>
+        <span id={descriptionId} className="text-muted-foreground">
+          {AUTOMATIONS[automation].description}
+        </span>
+        {children}
+      </div>
+    </div>
+  )
+}
+
+interface AutomationCheckboxesProps {
+  value: Record<ScheduledAutomation, boolean>
+  onChange: (key: ScheduledAutomation, checked: boolean) => void
+  disabled?: boolean
+}
+
+/** One checkbox per schedule, as a list; the import form's choice of what starts switched on. */
+export function AutomationCheckboxes({ value, onChange, disabled }: AutomationCheckboxesProps) {
+  return (
     <ul className="flex flex-col gap-2">
-      {AUTOMATION_KEYS.map((key) => {
-        const id = `${baseId}-${key}`
-        const descriptionId = `${id}-description`
-        return (
-          <li key={key} className="flex items-start gap-2 text-sm">
-            <Checkbox
-              id={id}
-              className="mt-0.5"
-              checked={value[key]}
-              disabled={disabled}
-              aria-describedby={descriptionId}
-              onCheckedChange={(checked) => onChange(key, checked === true)}
-            />
-            <div className="flex min-w-0 flex-col">
-              <label htmlFor={id} className="cursor-pointer font-medium select-none">
-                {AUTOMATIONS[key].label}
-              </label>
-              <span id={descriptionId} className="text-muted-foreground">
-                {AUTOMATIONS[key].description}
-              </span>
-              {renderExtra?.(key)}
-            </div>
-          </li>
-        )
-      })}
+      {SCHEDULED_AUTOMATION_KEYS.map((key) => (
+        <li key={key}>
+          <AutomationCheckbox
+            automation={key}
+            checked={value[key]}
+            disabled={disabled}
+            onChange={(checked) => onChange(key, checked)}
+          />
+        </li>
+      ))}
     </ul>
   )
 }

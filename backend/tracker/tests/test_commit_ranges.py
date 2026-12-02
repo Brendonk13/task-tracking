@@ -8,23 +8,33 @@ from tracker import models
 from tracker.integrations import claude_runner
 from tracker.services import diff_explanations
 from tracker.tests import fakes
+from tracker.tests.test_automation_schedules import (
+    FIRST_SLOT,
+    next_run_at,
+    raise_ticket_for,
+    switched_on,
+    tick,
+    ticked,
+)
 from tracker.tests.test_crons_explain_diffs import (
     EXPLAIN_SKILL,
     PR_REPO,
-    START,
     answer_explanations,
     asked_path,
-    explain,
+    explained_numbers,
     explanation_calls,
-    import_pull_requests,
     is_explanation,
-    listed_pr,
 )
+from tracker.tests.test_crons_prs import import_pull_requests, listed_pr, number_for
 
 pytestmark = pytest.mark.django_db
 
 NUMBER = 10264
-"""The captured PR these tests list the commits of; nothing is marked on it."""
+"""The captured PR these tests list the commits of; no ticket has a schedule on it."""
+
+START = "2026-12-01 21:58:00"
+"""When the minute's tick takes the ranges asked for here: 4:58 PM Eastern, a time no
+default schedule fires at, so a run it starts is the range's alone."""
 
 BASE_REF = "b" * 40
 """What ``baseRefOid`` says: main's tip, which has moved on past the fork point."""
@@ -105,10 +115,8 @@ def serve_compare(fake_processes, oids: list[str], *, diverged=(), identical=())
 
 @pytest.fixture
 def pull_request(client, cron_settings, fake_processes) -> dict:
-    """The imported PR, never marked for explaining."""
-    prs = import_pull_requests(client, cron_settings, fake_processes)
-    assert prs[NUMBER]["explain_diff_interval_minutes"] is None
-    return prs[NUMBER]
+    """The imported PR; no schedule is on anywhere."""
+    return import_pull_requests(client, cron_settings, fake_processes)[NUMBER]
 
 
 def ask(client, pull_request_id: int, base: str, head: str):
@@ -234,13 +242,13 @@ def test_the_same_range_asked_for_twice_is_one_row_whatever_length_of_sha_names_
 
     The row is created ``pending`` and shows up on the commit whose own range it is, in
     the PR's list of explanations, and as work due: the minute trigger that answers 204
-    with nothing to do starts a run for it, although the PR was never marked.
+    with nothing to do starts a run for it, although no ticket has a schedule on.
     """
     oids = serve_commits(fake_processes, 3)
     serve_compare(fake_processes, oids)
 
     with freeze_time(START):
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+        assert client.post("/crons/tick").status_code == 204
 
     created = ask(client, pull_request["id"], oids[0][:7], oids[1][:10].upper())
     assert created.status_code == 201, created.content
@@ -266,7 +274,7 @@ def test_the_same_range_asked_for_twice_is_one_row_whatever_length_of_sha_names_
     assert models.CommitRangeExplanation.objects.count() == 2
 
     with freeze_time(START):
-        assert client.post("/crons/explain-diffs/run").status_code == 202
+        assert client.post("/crons/tick").status_code == 202
 
 
 def test_asking_again_for_a_failed_range_puts_it_back_to_pending(
@@ -290,21 +298,25 @@ def test_asking_again_for_a_failed_range_puts_it_back_to_pending(
 def test_pending_range_is_explained_by_the_minute_run_in_its_checkout_with_the_explain_fence(
     client, cron_settings, fake_processes, pull_request
 ):
-    """The explain-diffs run picks the range up although the PR is not marked, and closes it.
+    """The minute's tick takes the range up although no schedule is on, and closes it.
+
+    Asking was the request: a range needs no schedule on its ticket — this PR has no
+    ticket at all — so the tick that has nothing else to do starts a run for it.
 
     The session is the same kind as a whole-PR explanation — same purpose, checkout,
     model and fence — but its prompt points at exactly ``git diff base..head`` after
     fetching the branch, and the file it is told to write names both short shas and the
     session. Afterwards the row is ``done`` with that file, it is served as a page, and
-    the commit it belongs to shows it. The PR, never marked, has no whole-PR one.
+    the commit it belongs to shows it. The PR, which nobody asked to have explained
+    whole, has no whole-PR one.
     """
     oids = serve_commits(fake_processes, 3)
     serve_compare(fake_processes, oids)
     row = ask(client, pull_request["id"], oids[0], oids[1]).json()
     answer_explanations(fake_processes, cron_settings)
+    assert not models.AutomationSchedule.objects.exists()
 
-    with freeze_time(START):
-        run = explain(client)
+    run = ticked(client, START)
 
     assert run["status"] == "finished" and run["summary"] == "1 explanation", run
     [call] = explanation_calls(fake_processes)
@@ -318,7 +330,7 @@ def test_pending_range_is_explained_by_the_minute_run_in_its_checkout_with_the_e
     assert "ONLY" in prompt, prompt
     path = asked_path(call, cron_settings)
     assert path.name == (
-        f"2026-09-21-explanation-{PR_REPO.replace('/', '-')}-pr{NUMBER}-"
+        f"2026-12-01-explanation-{PR_REPO.replace('/', '-')}-pr{NUMBER}-"
         f"{oids[0][:7]}-{oids[1][:7]}-{session_id}.html"
     ), path.name
     assert set(call.values_after("--allowedTools")) == set(
@@ -349,7 +361,7 @@ def test_pending_range_is_explained_by_the_minute_run_in_its_checkout_with_the_e
 
     # Done is done: nothing is due any more, and asking again is the same row.
     with freeze_time(START):
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+        assert client.post("/crons/tick").status_code == 204
     assert ask(client, pull_request["id"], oids[0], oids[1]).status_code == 200
     assert models.CommitRangeExplanation.objects.count() == 1
 
@@ -370,8 +382,7 @@ def test_a_range_run_that_dies_fails_the_row_alerts_and_can_be_retried(
         fakes.Reply(match=is_explanation, returncode=1, stderr="credit balance too low")
     )
 
-    with freeze_time(START):
-        explain(client)
+    ticked(client, START)
 
     failed = models.CommitRangeExplanation.objects.get(id=row["id"])
     assert failed.status == models.CommitRangeExplanationStatus.FAILED
@@ -390,8 +401,7 @@ def test_a_range_run_that_dies_fails_the_row_alerts_and_can_be_retried(
     fake_processes.replies.pop()
     answer_explanations(fake_processes, cron_settings)
     assert ask(client, pull_request["id"], oids[0], oids[1]).json()["status"] == "pending"
-    with freeze_time(START):
-        explain(client)
+    ticked(client, START)
     assert models.CommitRangeExplanation.objects.get(id=row["id"]).status == "done"
 
 
@@ -406,8 +416,7 @@ def test_a_range_in_a_repo_with_no_checkout_is_failed_with_the_repo_dirs_alert(
     elsewhere.mkdir()
     cron_settings.REPO_DIRS = {"someone/else": str(elsewhere)}
 
-    with freeze_time(START):
-        run = explain(client)
+    run = ticked(client, START)
 
     assert explanation_calls(fake_processes) == []
     failed = models.CommitRangeExplanation.objects.get(id=row["id"])
@@ -416,27 +425,132 @@ def test_a_range_in_a_repo_with_no_checkout_is_failed_with_the_repo_dirs_alert(
     [alert] = [a for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
     assert alert["pull_request"]["number"] == NUMBER and "REPO_DIRS" in alert["message"]
     with freeze_time(START):
-        assert client.post("/crons/explain-diffs/run").status_code == 204
+        assert client.post("/crons/tick").status_code == 204
 
 
-def test_a_range_left_running_by_a_dead_run_is_failed_so_it_can_be_retried(
+def test_a_range_left_running_by_a_dead_run_is_failed_by_the_next_explaining_run(
     client, cron_settings, fake_processes, pull_request
 ):
-    """Runs are single-flight, so a ``running`` range at the start of one has been orphaned."""
+    """Runs are single-flight, so a ``running`` range at the start of one has been orphaned.
+
+    Left alone it would read "Explaining…" for ever and, being neither pending nor
+    failed, could not even be retried; so the next run that explains anything fails it
+    first, and then does its own work. Here that run is started by another range.
+    """
+    oids = serve_commits(fake_processes, 3)
+    serve_compare(fake_processes, oids)
+    orphan = ask(client, pull_request["id"], oids[0], oids[1]).json()
+    models.CommitRangeExplanation.objects.filter(id=orphan["id"]).update(
+        status=models.CommitRangeExplanationStatus.RUNNING
+    )
+    fresh = ask(client, pull_request["id"], oids[1], oids[2]).json()
+    answer_explanations(fake_processes, cron_settings)
+
+    ticked(client, START)
+
+    orphaned = models.CommitRangeExplanation.objects.get(id=orphan["id"])
+    assert orphaned.status == models.CommitRangeExplanationStatus.FAILED
+    assert "stopped before it finished" in orphaned.error
+    assert models.CommitRangeExplanation.objects.get(id=fresh["id"]).status == "done"
+    [call] = explanation_calls(fake_processes)
+    assert f"git diff {oids[1]}..{oids[2]}" in call.arg_after("-p")
+
+
+def test_a_range_orphaned_by_a_dead_worker_is_failed_by_the_next_tick_with_nothing_else_due(
+    client, cron_settings, fake_processes, pull_request
+):
+    """The orphan does not wait for unrelated work to fall due before it can be retried.
+
+    The scheduled run explaining the range died with its worker; the next tick reaps
+    that run. Asking for the range again returns the same ``running`` row, so the only
+    way out is a run failing it. With no schedule on and no other range pending nothing
+    else is due, so a range left ``running`` has to count as work the tick owes — or no
+    run would ever come, and the row would read "Explaining…" for good.
+    """
     oids = serve_commits(fake_processes, 2)
     serve_compare(fake_processes, oids)
     row = ask(client, pull_request["id"], oids[0], oids[1]).json()
     models.CommitRangeExplanation.objects.filter(id=row["id"]).update(
         status=models.CommitRangeExplanationStatus.RUNNING
     )
+    assert ask(client, pull_request["id"], oids[0], oids[1]).json()["status"] == "running"
 
-    with freeze_time(START):
-        explain(client)
+    tick(client, START)
 
     orphaned = models.CommitRangeExplanation.objects.get(id=row["id"])
     assert orphaned.status == models.CommitRangeExplanationStatus.FAILED
-    assert "stopped before it finished" in orphaned.error
-    assert explanation_calls(fake_processes) == []
+
+
+def test_ranges_people_asked_for_go_before_due_schedules_under_a_tight_allowance(
+    client, cron_settings, fake_processes, pull_request
+):
+    """A range is a button somebody pressed and is watching; a schedule can wait a minute.
+
+    A range on one PR is pending and a ticket's hourly explanation of another falls due
+    at 5:00 PM, with one session allowed. The range gets it. The schedule is left due
+    rather than given its turn, so the tick at 5:01 explains its PR and only then moves
+    it on to 6:00.
+    """
+    cron_settings.CRON_MAX_SESSIONS_PER_RUN = 1
+    ticket_id = raise_ticket_for(client, "CON-2386")
+    scheduled_number = number_for("CON-2386")
+    relinked = client.patch(
+        f"/pull-requests/{models.PullRequest.objects.get(number=scheduled_number).id}",
+        json={"ticket_id": ticket_id, "actor_session_id": "human"},
+    )
+    assert relinked.status_code == 200, relinked.content
+    switched_on(client, ticket_id, "explain_diff")
+    oids = serve_commits(fake_processes, 2)
+    serve_compare(fake_processes, oids)
+    row = ask(client, pull_request["id"], oids[0], oids[1]).json()
+    answer_explanations(fake_processes, cron_settings)
+
+    ticked(client, FIRST_SLOT)
+
+    [call] = explanation_calls(fake_processes)
+    assert f"git diff {oids[0]}..{oids[1]}" in call.arg_after("-p"), call.arg_after("-p")
+    assert models.CommitRangeExplanation.objects.get(id=row["id"]).status == "done"
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T22:00:00+00:00"
+
+    ticked(client, "2026-12-01 22:01:03")
+
+    calls = explanation_calls(fake_processes)
+    assert len(calls) == 2, fake_processes.argvs_to("claude")
+    assert explained_numbers(calls[1:]) == {scheduled_number}
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+
+
+def test_a_tick_that_cannot_start_explanations_fails_its_ranges_and_settles_its_schedules(
+    client, cron_settings, fake_processes, pull_request
+):
+    """With ``CLAUDE_BIN`` blank the explain step stands down once, and owes nothing after.
+
+    A range is pending and a ticket's explanation is due, so the 5:00 tick starts a run;
+    the step cannot start a session and says so in one alert. Left as they were, both
+    would start the same empty run and the same alert every minute until the config is
+    fixed. So the due schedule is given its turn, and the range — which has no next
+    slot to wait for — is failed with a pointer to the run's alert; asking again once
+    the config is fixed is the retry. The tick at 5:01 has nothing due.
+    """
+    cron_settings.CLAUDE_BIN = ""
+    ticket_id = raise_ticket_for(client, "CON-9999")
+    switched_on(client, ticket_id, "explain_diff")
+    oids = serve_commits(fake_processes, 2)
+    serve_compare(fake_processes, oids)
+    row = ask(client, pull_request["id"], oids[0], oids[1]).json()
+
+    run = ticked(client, FIRST_SLOT)
+
+    alerts = [a["message"] for a in client.get("/alerts").json() if a["cron_run_id"] == run["id"]]
+    assert alerts == ["Skipped explain pull request diffs: set CLAUDE_BIN."], alerts
+    failed = models.CommitRangeExplanation.objects.get(id=row["id"])
+    assert failed.status == models.CommitRangeExplanationStatus.FAILED
+    assert failed.error == (
+        f"The run could not start explanation sessions; see the alerts of cron run {run['id']}."
+    )
+    assert next_run_at(ticket_id, "explain_diff") == "2026-12-01T23:00:00+00:00"
+    assert tick(client, "2026-12-01 22:01:03").status_code == 204
+    assert fake_processes.calls_to("claude") == []
 
 
 def test_commit_explanation_page_is_404_for_another_prs_range_and_for_a_missing_file(
@@ -450,8 +564,7 @@ def test_commit_explanation_page_is_404_for_another_prs_range_and_for_a_missing_
     assert client.get(url).status_code == 404  # pending: nothing written yet
 
     answer_explanations(fake_processes, cron_settings)
-    with freeze_time(START):
-        explain(client)
+    ticked(client, START)
     assert client.get(url).status_code == 200
 
     other = models.PullRequest.objects.exclude(id=pull_request["id"]).first()

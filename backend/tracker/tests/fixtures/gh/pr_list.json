@@ -46,7 +46,9 @@
         "messageHeadline": "wire the key into stratos workloads",
         "oid": "5ccc11caacdbf528b01df78b399341fcc9c6bccb"
       }
-    ]
+    ],
+    "isDraft": false,
+    "baseRefName": "main"
   },
   {
     "author": {
@@ -80,7 +82,9 @@
         "messageHeadline": "Unskip Forms auto-save validation test",
         "oid": "557ad7f8f9abeaf72b6d62d085ef0bf9f641916f"
       }
-    ]
+    ],
+    "isDraft": false,
+    "baseRefName": "main"
   },
   {
     "author": {
@@ -129,6 +133,8 @@
         "messageHeadline": "reference terminology/README.md",
         "oid": "925212ec512b4c261628d23948b422a1faf94cc3"
       }
-    ]
+    ],
+    "isDraft": false,
+    "baseRefName": "main"
   }
 ]

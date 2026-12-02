@@ -25,15 +25,15 @@ class Command(BaseCommand):
         parser.add_argument(
             "--kind",
             choices=[choice.value for choice in models.CronRunKind],
-            default=models.CronRunKind.PASS,
+            default=models.CronRunKind.SCHEDULED,
             help="Which job a new run does. Ignored when a run id is given.",
         )
 
     def handle(self, *args, **options):
         """Do the run named on the command line, or start one when none is named.
 
-        A detached worker is handed the id of the run ``POST /crons/run`` already
-        recorded, precisely so it does *that* run: a worker that started one of its own
+        A detached worker is handed the id of the run the API already recorded,
+        precisely so it does *that* run: a worker that started one of its own
         would leave the recorded row ``running`` for ever, and the frontend, which
         follows the id it was given, would watch a run nobody was doing. For the same
         reason ``--kind`` only shapes a run this command records itself: a recorded

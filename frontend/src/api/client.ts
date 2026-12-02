@@ -27,3 +27,20 @@ export function errorDetail(error: unknown): string | undefined {
   }
   return undefined
 }
+
+/**
+ * The reason a request was refused as invalid (422), from the first entry of the `detail`
+ * list django-ninja sends, e.g. "bad minute". Pydantic starts the message of a validator that
+ * raised with "Value error, ", which is its own wording and not the backend's, so that is
+ * taken off. `undefined` when the body is not that shape.
+ */
+export function validationMessage(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("detail" in error)) return undefined
+  const { detail } = error as { detail: unknown }
+  if (!Array.isArray(detail)) return undefined
+  const first: unknown = detail[0]
+  if (typeof first !== "object" || first === null || !("msg" in first)) return undefined
+  const { msg } = first as { msg: unknown }
+  if (typeof msg !== "string" || msg === "") return undefined
+  return msg.replace(/^Value error, /, "")
+}

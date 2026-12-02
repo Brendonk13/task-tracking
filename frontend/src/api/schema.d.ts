@@ -355,6 +355,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tickets/{ticket_id}/requirements/{requirement_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Requirement
+         * @description Check this one requirement now, in a session of its own.
+         *
+         *     ``run_check`` for ``requirements``, narrowed to one row: the verdict joins that
+         *     requirement's history the same way, with the session, commit and time. The run
+         *     is single flight per requirement, apart from the whole-list run, and is shown as
+         *     the requirement's ``last_run``. 202 when this call started it, 200 when it joined
+         *     one going; 404 when the ticket has no such requirement.
+         */
+        post: operations["tracker_api_tickets_check_requirement"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/questions/{question_id}/ask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask Question
+         * @description Ask this one question now, in a session of its own.
+         *
+         *     ``run_check`` for ``questions``, narrowed to one row; see ``check_requirement``.
+         *     The run is shown as the question's ``last_run``.
+         */
+        post: operations["tracker_api_tickets_ask_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tickets/{ticket_id}/tasks": {
         parameters: {
             query?: never;
@@ -967,6 +1016,7 @@ export interface components {
             created_at: string;
             /** Answers */
             answers: components["schemas"]["QuestionAnswer"][];
+            last_run: components["schemas"]["AutomationRun"] | null;
         };
         /**
          * QuestionAnswer
@@ -1010,6 +1060,7 @@ export interface components {
             created_at: string;
             /** Checks */
             checks: components["schemas"]["RequirementCheck"][];
+            last_run: components["schemas"]["AutomationRun"] | null;
         };
         /**
          * RequirementCheck
@@ -2437,6 +2488,70 @@ export interface operations {
                  *     takes minutes whoever asked for it.
                  */
                 check: "requirements" | "questions";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_check_requirement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+                requirement_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_ask_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+                question_id: number;
             };
             cookie?: never;
         };

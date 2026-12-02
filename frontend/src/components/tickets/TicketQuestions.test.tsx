@@ -15,11 +15,11 @@ import { renderWithProviders } from "@/test/render"
 
 // Questions convention: a "Questions" section with an "Ask questions" button at the top, then
 // a list labelled "Questions", oldest first. Each row shows the question, its latest answer (or
-// "Not asked yet."), and a meta line: "Asked <Eastern time>", "on <short sha>", the session's
-// name and its resume command (left off when the last run's session, already listed under the
-// button, gave it). Each answer sits in a closed <details> whose summary reads "Answer"; older
-// answers sit in a closed <details> inside it ("N earlier answers").
-// A "Remove question: <text>" button takes one off; a form adds one.
+// "Not asked yet."), and a meta line that stays in view: "Asked <Eastern time>", "on <short
+// sha>", the session's name and a button copying its resume command, on every answer. Each answer
+// sits in a closed <details> whose summary reads "Answer"; older answers sit in a closed
+// <details> inside it ("N earlier answers"). An "Ask this question: <text>" button asks that one
+// alone; a "Remove question: <text>" button takes one off; a form adds one.
 
 const DIRECTORY = "/home/dev/worktrees/1_lint"
 
@@ -116,7 +116,7 @@ describe("TicketQuestions", () => {
     expect(within(meta).getByText("quiet-fox")).toBeVisible()
 
     const command = `cd ${DIRECTORY} && claude --resume sess-ask-7`
-    expect(within(meta).getByText(command).tagName).toBe("CODE")
+    expect(within(meta).queryByText(command)).toBeNull()
     await user.click(within(meta).getByRole("button", { name: "Resume session quiet-fox" }))
     expect(await navigator.clipboard.readText()).toBe(command)
   })
@@ -202,16 +202,15 @@ describe("TicketQuestions", () => {
     expect(earlier).toHaveTextContent("Asked Nov 20, 10:00 AM EST")
   })
 
-  it("shows the resume command once, at the run, when the run's session gave the answers", async () => {
+  it("shows when, at which commit and a resume button on every answer without opening it", async () => {
     const session = { session_id: "sess-ask-7", name: "quiet-fox", directory: DIRECTORY }
-    const command = `cd ${DIRECTORY} && claude --resume sess-ask-7`
     renderQuestions(
       makeTicketDetail({
         id: 7,
         questions: [
           makeQuestion({
             text: "Is the cron idempotent?",
-            answers: [makeQuestionAnswer({ session })],
+            answers: [makeQuestionAnswer({ session, asked_at: "2026-11-29T20:42:00Z" })],
           }),
           makeQuestion({
             text: "Which endpoint writes the timeline entry?",
@@ -228,16 +227,40 @@ describe("TicketQuestions", () => {
         },
       }),
     )
-    const region = await section()
-    expect(within(region).getAllByText(command)).toHaveLength(1)
-    expect(within(region).getAllByRole("button", { name: "Resume session quiet-fox" })).toHaveLength(
-      1,
-    )
+    await section()
     for (const text of ["Is the cron idempotent?", "Which endpoint writes the timeline entry?"]) {
       const meta = rowOf(text).querySelector<HTMLElement>("[data-slot='check-meta']")!
-      expect(within(meta).getByText("quiet-fox")).toBeInTheDocument()
-      expect(within(meta).queryByText(command)).toBeNull()
+      expect(meta).toBeVisible()
+      expect(meta).toHaveTextContent(/^Asked .*on 0f1e2d3/)
+      expect(within(meta).getByRole("button", { name: "Resume session quiet-fox" })).toBeVisible()
     }
+    expect(rowOf("Is the cron idempotent?")).toHaveTextContent("Asked Nov 29, 3:42 PM EST")
+  })
+
+  it("asks one question on its own: the row reads running while the others stay free", async () => {
+    const user = userEvent.setup()
+    const idempotent = makeQuestion({ text: "Is the cron idempotent?" })
+    const endpoint = makeQuestion({ text: "Which endpoint writes the timeline entry?" })
+    const ticket = renderQuestions(makeTicketDetail({ id: 7, questions: [idempotent, endpoint] }))
+    const region = await section()
+    const button = within(region).getByRole("button", {
+      name: "Ask this question: Is the cron idempotent?",
+    })
+
+    await user.click(button)
+
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(ticket.itemRunRequests).toEqual([{ check: "questions", itemId: idempotent.id }])
+    const row = rowOf("Is the cron idempotent?")
+    expect(row).toHaveTextContent(/Running, started/)
+    expect(row).not.toHaveTextContent("Not asked yet.")
+    expect(rowOf("Which endpoint writes the timeline entry?")).toHaveTextContent("Not asked yet.")
+    expect(
+      within(region).getByRole("button", {
+        name: "Ask this question: Which endpoint writes the timeline entry?",
+      }),
+    ).toBeEnabled()
+    expect(within(region).getByRole("button", { name: "Ask questions" })).toBeEnabled()
   })
 
   it('adds a question with actor "human" and clears the box', async () => {

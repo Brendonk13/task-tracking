@@ -508,6 +508,11 @@ class CronRun(models.Model):
         null=True,
         blank=True,
     )
+    # The one requirement or question a ``TicketCheck`` run is about, when a person
+    # asked about just that one; null when the run works through the whole list. Not a
+    # foreign key: the row may be removed while its run is in flight, and the run's
+    # history should outlive it.
+    target_id = models.PositiveIntegerField(null=True, blank=True)
     started_at = models.DateTimeField(auto_now_add=True)
     created_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
@@ -533,13 +538,28 @@ class CronRun(models.Model):
                 name="one_running_cron_run_per_kind",
             ),
             # Their single flight is per ticket and automation instead: pressing the
-            # same button twice must not pay for the same session twice.
+            # same button twice must not pay for the same session twice. A check asked
+            # about one item is its own job, keyed by the item, so asking one question
+            # neither waits for nor joins the run that asks them all. Two constraints
+            # rather than one over all three columns because a unique index treats
+            # every null as distinct, which would let whole-list runs stack up.
             models.UniqueConstraint(
                 fields=["ticket", "automation"],
                 condition=models.Q(
-                    status=CronRunStatus.RUNNING, kind=CronRunKind.ON_DEMAND
+                    status=CronRunStatus.RUNNING,
+                    kind=CronRunKind.ON_DEMAND,
+                    target_id__isnull=True,
                 ),
                 name="one_running_on_demand_run_per_ticket_automation",
+            ),
+            models.UniqueConstraint(
+                fields=["ticket", "automation", "target_id"],
+                condition=models.Q(
+                    status=CronRunStatus.RUNNING,
+                    kind=CronRunKind.ON_DEMAND,
+                    target_id__isnull=False,
+                ),
+                name="one_running_on_demand_run_per_ticket_check_target",
             ),
         ]
 

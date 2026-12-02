@@ -1374,6 +1374,22 @@ curl -s -X POST http://localhost:8000/api/tickets/1/questions \
 Remove a question and each answer to it. The actor is a query parameter, and the
 responses are the same as for a requirement.
 
+#### `POST /api/tickets/{id}/requirements/{requirement_id}/check` and `POST /api/tickets/{id}/questions/{question_id}/ask`
+
+Start a session that works through one requirement or one question only. It is the
+same as `checks/{check}/run`, but the prompt contains only that item. The verdict or
+answer is added to the history of that item, with the session, the commit and the time.
+
+The run is shown as `last_run` on that requirement or question, not in `check_runs`.
+Each item has its own single flight: a second request while the item's run is in
+flight joins it (`200`). A run for one item does not block the run for the whole
+list, and the whole list does not block it. `202` when this call started the run.
+`404` when the ticket does not have that item.
+
+```bash
+curl -s -X POST http://localhost:8000/api/tickets/1/questions/3/ask
+```
+
 #### `POST /api/tickets/{id}/checks/{check}/run`
 
 Start a session that works through one list of the ticket (see "Requirements and

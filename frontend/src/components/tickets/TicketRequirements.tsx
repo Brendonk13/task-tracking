@@ -3,13 +3,19 @@ import { X } from "lucide-react"
 import {
   useAddRequirement,
   useRemoveRequirement,
+  useRunTicketCheckItem,
   type Requirement,
   type RequirementCheck,
   type RequirementKind,
   type RequirementVerdict,
   type TicketDetail,
 } from "@/api/hooks/tickets"
-import { CheckMeta, CheckRunControls } from "@/components/tickets/TicketCheckRun"
+import {
+  CheckMeta,
+  CheckRunControls,
+  ItemRunButton,
+  ItemRunStatus,
+} from "@/components/tickets/TicketCheckRun"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -72,6 +78,7 @@ function CheckBody({ check }: { check: RequirementCheck }) {
 
 function RequirementRow({ ticketId, requirement }: { ticketId: number; requirement: Requirement }) {
   const remove = useRemoveRequirement(ticketId)
+  const runOne = useRunTicketCheckItem(ticketId)
   // Newest first: the first check is where the requirement stands, the rest is how it got there.
   const [latest, ...earlier] = requirement.checks
 
@@ -80,6 +87,13 @@ function RequirementRow({ ticketId, requirement }: { ticketId: number; requireme
       <div className="flex items-start gap-2">
         <p className="min-w-0 flex-1 text-sm font-medium whitespace-pre-wrap">{requirement.text}</p>
         <VerdictBadge check={latest} />
+        <ItemRunButton
+          mutation={runOne}
+          check="requirements"
+          itemId={requirement.id}
+          label={`Check this requirement: ${requirement.text}`}
+          run={requirement.last_run}
+        />
         <Button
           type="button"
           variant="ghost"
@@ -91,6 +105,7 @@ function RequirementRow({ ticketId, requirement }: { ticketId: number; requireme
           <X aria-hidden="true" />
         </Button>
       </div>
+      <ItemRunStatus mutation={runOne} run={requirement.last_run} />
       {latest !== undefined && <CheckBody check={latest} />}
       {earlier.length > 0 && (
         <details className="text-sm">

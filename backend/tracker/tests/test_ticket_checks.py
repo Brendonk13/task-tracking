@@ -598,3 +598,116 @@ def test_a_blank_answer_is_not_an_answer_and_a_dead_session_answers_nothing(
 
     assert dead["problems"] == [f"Questions for ticket {ticket_id} failed: exited 1: boom"]
     assert detail(client, ticket_id)["questions"][0]["answers"] == []
+
+
+# ---- one item at a time ----
+
+
+def ask_one(client, ticket_id: int, check: str, row_id: int):
+    action = "check" if check == "requirements" else "ask"
+    return client.post(f"/tickets/{ticket_id}/{check}/{row_id}/{action}")
+
+
+def row(detail_json: dict, check: str, row_id: int) -> dict:
+    [found] = [r for r in detail_json[check] if r["id"] == row_id]
+    return found
+
+
+def test_asking_one_question_asks_only_it_and_shows_the_run_on_that_question(
+    client, cron_settings, fake_processes
+):
+    """A run about one question is its own job: shown on the question, not the button.
+
+    The answer joins that question's history like any other, with the session, commit
+    and time, and the other questions are neither asked nor touched.
+    """
+    ticket_id = create_ticket(client)
+    where = added_question(client, ticket_id, "Where is the token refreshed?")
+    why = added_question(client, ticket_id, "Why is the retry capped at three?")
+    assert where["last_run"] is None
+
+    started = ask_one(client, ticket_id, "questions", why["id"])
+
+    assert started.status_code == 202, started.content
+    run = row(started.json(), "questions", why["id"])["last_run"]
+    assert run["status"] == "running"
+    assert row(started.json(), "questions", where["id"])["last_run"] is None
+    assert started.json()["check_runs"] == NEVER_RUN
+    recorded = client.get(f"/crons/runs/{run['id']}").json()
+    assert (recorded["kind"], recorded["automation"]) == ("on_demand", "questions")
+
+    on_commit(fake_processes)
+    answer(fake_processes, {"id": why["id"], "answer": "retry.py:12 caps it."})
+    call_command("run_cron", str(run["id"]))
+
+    after = detail(client, ticket_id)
+    ended = row(after, "questions", why["id"])["last_run"]
+    assert (ended["id"], ended["status"], ended["problems"]) == (run["id"], "finished", [])
+    session = session_of(client, ticket_id, "ticket_questions")
+    assert ended["sessions"] == [actor_of(session)]
+    [given] = row(after, "questions", why["id"])["answers"]
+    assert given["answer"] == "retry.py:12 caps it."
+    assert given["commit_sha"] == HEAD
+    assert given["session"] == actor_of(session)
+    assert row(after, "questions", where["id"])["answers"] == []
+    prompt = fake_processes.calls_to("claude")[0].arg_after("-p")
+    assert f"[{why['id']}] Why is the retry capped at three?" in prompt
+    assert "Where is the token refreshed?" not in prompt
+
+
+def test_checking_one_requirement_records_only_its_verdict(
+    client, cron_settings, fake_processes
+):
+    ticket_id = create_ticket(client)
+    sso = added_requirement(client, ticket_id, SSO)
+    audit = added_requirement(client, ticket_id, AUDIT)
+
+    started = ask_one(client, ticket_id, "requirements", audit["id"])
+    assert started.status_code == 202, started.content
+    run = row(started.json(), "requirements", audit["id"])["last_run"]
+
+    on_commit(fake_processes)
+    judge(fake_processes, {"id": audit["id"], "verdict": "partial", "evidence": "No failures."})
+    call_command("run_cron", str(run["id"]))
+
+    after = detail(client, ticket_id)
+    [check] = row(after, "requirements", audit["id"])["checks"]
+    assert (check["verdict"], check["commit_sha"]) == ("partial", HEAD)
+    assert row(after, "requirements", sso["id"])["checks"] == []
+    assert row(after, "requirements", audit["id"])["last_run"]["status"] == "finished"
+    prompt = fake_processes.calls_to("claude")[0].arg_after("-p")
+    assert AUDIT in prompt and SSO not in prompt
+
+
+def test_one_item_runs_are_single_flight_per_item_and_apart_from_the_whole_list(
+    client, cron_settings, fake_processes
+):
+    ticket_id = create_ticket(client)
+    where = added_question(client, ticket_id, "Where is the token refreshed?")
+    why = added_question(client, ticket_id, "Why is the retry capped at three?")
+
+    first = ask_one(client, ticket_id, "questions", where["id"])
+    again = ask_one(client, ticket_id, "questions", where["id"])
+    other = ask_one(client, ticket_id, "questions", why["id"])
+    whole = asked(client, ticket_id, "questions")
+
+    assert (first.status_code, again.status_code, other.status_code) == (202, 200, 202)
+    first_run = row(first.json(), "questions", where["id"])["last_run"]
+    assert row(again.json(), "questions", where["id"])["last_run"]["id"] == first_run["id"]
+    other_run = row(other.json(), "questions", why["id"])["last_run"]
+    assert len({first_run["id"], other_run["id"], whole["id"]}) == 3
+    assert len(fake_processes.popen_calls) == 3
+
+
+def test_asking_about_a_row_not_on_the_ticket_is_404_and_starts_nothing(
+    client, cron_settings, fake_processes
+):
+    ticket_id = create_ticket(client)
+    other_id = create_ticket(client, title="Another ticket")
+    elsewhere = added_question(client, other_id, "Where is the token refreshed?")
+    sso = added_requirement(client, other_id, SSO)
+
+    assert ask_one(client, ticket_id, "questions", elsewhere["id"]).status_code == 404
+    assert ask_one(client, ticket_id, "requirements", sso["id"]).status_code == 404
+    assert ask_one(client, ticket_id + 99, "questions", elsewhere["id"]).status_code == 404
+    assert fake_processes.popen_calls == []

@@ -1,14 +1,15 @@
-import { Play } from "lucide-react"
+import { Loader2, Play } from "lucide-react"
 import {
   useRunTicketCheck,
+  type useRunTicketCheckItem,
+  type AutomationRun,
   type TicketCheck,
   type TicketDetail,
 } from "@/api/hooks/tickets"
 import type { components } from "@/api/schema.d.ts"
 import { ResumeSessionButton } from "@/components/sessions/ResumeSessionButton"
-import { LastRun, RunSessions } from "@/components/tickets/RunStatus"
+import { LastRun, RelativeTime, RunSessions } from "@/components/tickets/RunStatus"
 import { Button } from "@/components/ui/button"
-import { resumeCommand } from "@/lib/sessions"
 import { formatEasternTime } from "@/lib/time"
 
 type Actor = components["schemas"]["Actor"]
@@ -62,22 +63,21 @@ export function CheckRunControls({
 /**
  * Where a verdict or an answer came from: when the session was started, in Eastern time; the
  * commit its checkout was on (blank when the directory was not a git checkout, and then left
- * out); and which session it was, with the command that reopens its transcript — the place to
- * go when the short answer here is not enough. `showResume` is off when that command is already
- * on screen (the last run's session, listed under its button), so it is not repeated per item.
+ * out); and which session it was, with a button that copies the command reopening its
+ * transcript — the place to go when the short answer here is not enough. The button is on every
+ * item, even when one session answered several: a reader looking at one answer should not have
+ * to work out which run line above it belongs to.
  */
 export function CheckMeta({
   label,
   at,
   commitSha,
   session,
-  showResume = true,
 }: {
   label: string
   at: string
   commitSha: string
   session: Actor | null
-  showResume?: boolean
 }) {
   return (
     <div
@@ -96,22 +96,102 @@ export function CheckMeta({
         </span>
       )}
       {session !== null && (
-        <span data-slot="check-session" className="font-medium text-foreground">
-          {session.name}
-        </span>
-      )}
-      {showResume && session !== null && session.directory !== null && (
-        <span className="flex min-w-0 items-center gap-1">
-          <code className="min-w-0 break-all font-mono select-all">
-            {resumeCommand(session.directory, session.session_id)}
-          </code>
-          <ResumeSessionButton
-            sessionId={session.session_id}
-            directory={session.directory}
-            name={session.name}
-          />
+        <span className="flex items-center gap-0.5">
+          <span data-slot="check-session" className="font-medium text-foreground">
+            {session.name}
+          </span>
+          {session.directory !== null && (
+            <ResumeSessionButton
+              sessionId={session.session_id}
+              directory={session.directory}
+              name={session.name}
+            />
+          )}
         </span>
       )}
     </div>
+  )
+}
+
+/** Shared by a row's run button and its status line, so a refused press shows on that row. */
+type ItemRunMutation = ReturnType<typeof useRunTicketCheckItem>
+
+/**
+ * Puts this one requirement or question to a session of its own, without re-running the rest of
+ * the list. Off while that row's own run is going; the list's run does not hold it up.
+ */
+export function ItemRunButton({
+  mutation,
+  check,
+  itemId,
+  label,
+  run,
+}: {
+  mutation: ItemRunMutation
+  check: TicketCheck
+  itemId: number
+  label: string
+  run: AutomationRun | null
+}) {
+  const running = run?.status === "running"
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-xs"
+      aria-label={label}
+      title={running ? "Running…" : label}
+      disabled={running || mutation.isPending}
+      onClick={() => mutation.mutate({ check, itemId })}
+    >
+      {running ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Play aria-hidden="true" />}
+    </Button>
+  )
+}
+
+/**
+ * How the row's own run is going: while it runs, when it started and the session to follow;
+ * once it is done, only what went wrong — the answer itself, with its time, commit and session,
+ * is the row's newest history entry.
+ */
+export function ItemRunStatus({
+  mutation,
+  run,
+}: {
+  mutation: ItemRunMutation
+  run: AutomationRun | null
+}) {
+  const problems =
+    run === null || run.status === "running"
+      ? []
+      : (run.status === "failed" ? [run.error] : run.problems).filter((problem) => problem !== "")
+  const session = run?.sessions.find((candidate) => candidate.directory !== null)
+  return (
+    <>
+      {run?.status === "running" && (
+        <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+          <span>
+            Running, started <RelativeTime iso={run.started_at} />
+          </span>
+          {session?.directory != null && (
+            <ResumeSessionButton
+              sessionId={session.session_id}
+              directory={session.directory}
+              name={session.name}
+            />
+          )}
+        </div>
+      )}
+      {problems.map((problem) => (
+        <p key={problem} role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
+      ))}
+      {mutation.isError && (
+        <p role="alert" className="text-xs text-destructive">
+          {mutation.error.message}
+        </p>
+      )}
+    </>
   )
 }

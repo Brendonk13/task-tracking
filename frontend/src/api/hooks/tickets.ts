@@ -48,9 +48,13 @@ const AUTOMATION_RUN_POLL_MS = 5000
  */
 export function hasAutomationRunInFlight(ticket: TicketDetail | undefined): boolean {
   if (ticket === undefined) return false
-  return [...Object.values(ticket.automation_runs), ...Object.values(ticket.check_runs)].some(
-    (run) => run?.status === "running",
-  )
+  return [
+    ...Object.values(ticket.automation_runs),
+    ...Object.values(ticket.check_runs),
+    // A run asked about one requirement or question is shown on that row.
+    ...ticket.requirements.map((requirement) => requirement.last_run),
+    ...ticket.questions.map((question) => question.last_run),
+  ].some((run) => run?.status === "running")
 }
 
 /**
@@ -271,6 +275,40 @@ export function useRunTicketCheck(id: number) {
         params: { path: { ticket_id: id, check } },
       })
       return unwrap(response, errorDetail(response.error) ?? "Could not start the run.")
+    },
+    onSuccess: (detail) => {
+      queryClient.setQueryData(ticketDetailQueryKey(id), detail)
+    },
+  })
+}
+
+/**
+ * Puts one requirement or question to a session of its own: the whole-list run narrowed to that
+ * row. Its state comes back as the row's `last_run`; like the list's button, a second press
+ * while it runs joins it.
+ */
+export function useRunTicketCheckItem(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async ({
+      check,
+      itemId,
+    }: {
+      check: TicketCheck
+      itemId: number
+    }): Promise<TicketDetail> => {
+      const fallback = "Could not start the run."
+      if (check === "requirements") {
+        const response = await api.POST(
+          "/api/tickets/{ticket_id}/requirements/{requirement_id}/check",
+          { params: { path: { ticket_id: id, requirement_id: itemId } } },
+        )
+        return unwrap(response, errorDetail(response.error) ?? fallback)
+      }
+      const response = await api.POST("/api/tickets/{ticket_id}/questions/{question_id}/ask", {
+        params: { path: { ticket_id: id, question_id: itemId } },
+      })
+      return unwrap(response, errorDetail(response.error) ?? fallback)
     },
     onSuccess: (detail) => {
       queryClient.setQueryData(ticketDetailQueryKey(id), detail)

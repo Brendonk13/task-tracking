@@ -472,15 +472,28 @@ def close(
         )
 
 
+def of_run(rows, run: models.CronRun):
+    """The rows a run is about: the one it was asked about, or the whole list.
+
+    A run about one item whose row has since been removed gets an empty list, and so
+    does nothing, as a run of an emptied list does.
+    """
+    if run.target_id is not None:
+        return rows.filter(id=run.target_id)
+    return rows.all()
+
+
 def check_requirements(run: models.CronRun) -> list[models.RequirementCheck]:
-    """Have one session judge every requirement of the run's ticket; record each verdict.
+    """Have one session judge the run's requirements; record each verdict.
+
+    The run's requirements are every one on its ticket, or the one it was asked about.
 
     A run that died records nothing but its failure. One that finished records a check
     for every requirement it gave a known verdict on, all against the commit and the
     moment the session started at.
     """
     ticket = run.ticket
-    requirements = list(ticket.requirements.all()) if ticket is not None else []
+    requirements = list(of_run(ticket.requirements, run)) if ticket is not None else []
     if not requirements:
         return []
     what = "Requirements check"
@@ -535,13 +548,15 @@ def check_requirements(run: models.CronRun) -> list[models.RequirementCheck]:
 
 
 def ask_questions(run: models.CronRun) -> list[models.QuestionAnswer]:
-    """Have one session answer every question of the run's ticket; record each answer.
+    """Have one session answer the run's questions; record each answer.
+
+    The run's questions are every one on its ticket, or the one it was asked about.
 
     Every question is asked every time. An answer is about the code at one commit, so
     the earlier ones are kept beside the new one rather than replaced by it.
     """
     ticket = run.ticket
-    questions = list(ticket.questions.all()) if ticket is not None else []
+    questions = list(of_run(ticket.questions, run)) if ticket is not None else []
     if not questions:
         return []
     what = "Questions"

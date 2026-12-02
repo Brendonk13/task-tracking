@@ -550,6 +550,13 @@ class Requirement(Schema):
     text: str
     created_at: datetime
     checks: list[RequirementCheck]
+    # The newest run asked about this requirement alone; null if there never was one.
+    last_run: AutomationRun | None
+
+    @staticmethod
+    def resolve_last_run(obj):
+        # Attached by the router; absent on a row loaded any other way.
+        return getattr(obj, "last_run", None)
 
     @staticmethod
     def resolve_checks(obj):
@@ -589,6 +596,13 @@ class Question(Schema):
     text: str
     created_at: datetime
     answers: list[QuestionAnswer]
+    # The newest run that asked this question alone; null if there never was one.
+    last_run: AutomationRun | None
+
+    @staticmethod
+    def resolve_last_run(obj):
+        # Attached by the router; absent on a row loaded any other way.
+        return getattr(obj, "last_run", None)
 
     @staticmethod
     def resolve_answers(obj):

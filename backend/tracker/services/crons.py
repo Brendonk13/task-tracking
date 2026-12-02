@@ -43,14 +43,21 @@ def start_run(
     *,
     ticket: models.Ticket | None = None,
     automation: models.Automation | str | None = None,
+    target_id: int | None = None,
 ) -> models.CronRun:
     """Record a run as ``running`` before any work happens, so a crash is still visible.
 
     ``ticket`` and ``automation`` are what an ``on_demand`` run was asked for; the
-    other kinds leave both out.
+    other kinds leave both out. ``target_id`` narrows a ``TicketCheck`` run to one
+    requirement or question.
     """
     return models.CronRun.objects.create(
-        trigger=trigger, pid=pid, kind=kind, ticket=ticket, automation=automation
+        trigger=trigger,
+        pid=pid,
+        kind=kind,
+        ticket=ticket,
+        automation=automation,
+        target_id=target_id,
     )
 
 

@@ -16,7 +16,9 @@ A ticket's schedules are not consulted. They say what the clock may do unasked
 
 The same goes for the two jobs no clock ever does (``models.TicketCheck``): checking a
 ticket's requirements and asking its questions. They are started, joined and read back
-here exactly as an automation is; ``Job`` is either.
+here exactly as an automation is; ``Job`` is either. A check can also be asked about
+one requirement or question alone (``target_id``): that run is its own job, single
+flight per item, and is read back on the item rather than beside the list's button.
 """
 
 from django.db import IntegrityError, transaction
@@ -26,6 +28,19 @@ from tracker.services import crons
 
 Job = models.Automation | models.TicketCheck
 """What an on-demand run can be asked to do: an automation, or a ticket check."""
+
+
+def target_refusal(
+    ticket: models.Ticket, check: models.TicketCheck, target_id: int
+) -> str | None:
+    """Why this one requirement or question cannot be asked about, or ``None``."""
+    if check == models.TicketCheck.REQUIREMENTS:
+        if not ticket.requirements.filter(id=target_id).exists():
+            return "This ticket has no such requirement."
+        return None
+    if not ticket.questions.filter(id=target_id).exists():
+        return "This ticket has no such question."
+    return None
 
 
 def refusal(ticket: models.Ticket, automation: Job) -> str | None:
@@ -58,20 +73,27 @@ def refusal(ticket: models.Ticket, automation: Job) -> str | None:
     return "This ticket has no open pull request to explain."
 
 
-def running_run(ticket: models.Ticket, automation: Job) -> models.CronRun | None:
+def running_run(
+    ticket: models.Ticket, automation: Job, target_id: int | None = None
+) -> models.CronRun | None:
     """The on-demand run of this automation on this ticket that is in flight, if any.
 
-    ``one_running_on_demand_run_per_ticket_automation`` means there is at most one.
+    ``target_id`` picks the run about that one item; left out, the whole-list run.
+    The two ``one_running_on_demand_run_per_ticket_*`` constraints mean there is at
+    most one either way.
     """
     return models.CronRun.objects.filter(
         kind=models.CronRunKind.ON_DEMAND,
         status=models.CronRunStatus.RUNNING,
         ticket=ticket,
         automation=automation,
+        target_id=target_id,
     ).first()
 
 
-def start_or_join(ticket: models.Ticket, automation: Job) -> tuple[models.CronRun, bool]:
+def start_or_join(
+    ticket: models.Ticket, automation: Job, target_id: int | None = None
+) -> tuple[models.CronRun, bool]:
     """Start this automation on this ticket in a detached worker, or join the one going.
 
     The second value says whether this call started the run. It is the promise both
@@ -84,28 +106,31 @@ def start_or_join(ticket: models.Ticket, automation: Job) -> tuple[models.CronRu
     button reading "running" — and refusing every later press — for ever.
     """
     crons.reap_stale()
-    running = running_run(ticket, automation)
+    running = running_run(ticket, automation, target_id)
     if running is not None:
         return running, False
     try:
         with transaction.atomic():
-            run = start(ticket, automation)
+            run = start(ticket, automation, target_id)
     except IntegrityError:
-        joined = running_run(ticket, automation)
+        joined = running_run(ticket, automation, target_id)
         if joined is not None:
             return joined, False
-        run = start(ticket, automation)
+        run = start(ticket, automation, target_id)
     crons.spawn_worker(run)
     return run, True
 
 
-def start(ticket: models.Ticket, automation: Job) -> models.CronRun:
+def start(
+    ticket: models.Ticket, automation: Job, target_id: int | None = None
+) -> models.CronRun:
     """Record the run a person just asked for."""
     return crons.start_run(
         models.CronRunTrigger.API,
         kind=models.CronRunKind.ON_DEMAND,
         ticket=ticket,
         automation=automation,
+        target_id=target_id,
     )
 
 
@@ -138,9 +163,33 @@ def latest_check_runs(ticket: models.Ticket) -> dict[str, models.CronRun | None]
     return _latest_runs(ticket, models.TicketCheck)
 
 
-def _latest_runs(ticket: models.Ticket, jobs) -> dict[str, models.CronRun | None]:
+def latest_target_runs(
+    ticket: models.Ticket,
+) -> dict[tuple[str, int], models.CronRun]:
+    """The newest run asked about each single requirement or question on this ticket.
+
+    Keyed by ``(check, target_id)``; an item nobody asked about alone is absent. One
+    query for the runs, then one per run kept for its problems — the lists are short.
+    """
     runs = models.CronRun.objects.filter(
-        kind=models.CronRunKind.ON_DEMAND, ticket=ticket
+        kind=models.CronRunKind.ON_DEMAND,
+        ticket=ticket,
+        automation__in=models.TicketCheck.values,
+        target_id__isnull=False,
+    )
+    latest: dict[tuple[str, int], models.CronRun] = {}
+    # Newest first, per CronRun.Meta.ordering, so the first seen per item wins.
+    for run in runs:
+        latest.setdefault((run.automation, run.target_id), run)
+    for run in latest.values():
+        run.problems = problems(run)
+    return latest
+
+
+def _latest_runs(ticket: models.Ticket, jobs) -> dict[str, models.CronRun | None]:
+    # Only whole-list runs: a run about one item is shown on that item.
+    runs = models.CronRun.objects.filter(
+        kind=models.CronRunKind.ON_DEMAND, ticket=ticket, target_id__isnull=True
     )
     latest: dict[str, models.CronRun | None] = {}
     for job in jobs:

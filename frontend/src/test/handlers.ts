@@ -224,6 +224,7 @@ export function makeRequirement(overrides: Partial<Requirement> = {}): Requireme
     text: `Requirement ${id}`,
     created_at: "2026-09-12T10:00:00Z",
     checks: [],
+    last_run: null,
     ...overrides,
   }
 }
@@ -257,6 +258,7 @@ export function makeQuestion(overrides: Partial<Question> = {}): Question {
     text: `Question ${id}?`,
     created_at: "2026-09-12T10:00:00Z",
     answers: [],
+    last_run: null,
     ...overrides,
   }
 }
@@ -364,6 +366,7 @@ export function statefulTicketDetail(
     return { ...current, automations }
   }
   const checkRunRequests: TicketCheck[] = []
+  const itemRunRequests: { check: TicketCheck; itemId: number }[] = []
   const requirementRequests: RequirementIn[] = []
   const questionRequests: QuestionIn[] = []
   const requirementRemovals: { requirementId: number; actor: string | null }[] = []
@@ -673,6 +676,28 @@ export function statefulTicketDetail(
       }
       return HttpResponse.json(detail, { status: 202 })
     }),
+    // One row put to a session of its own: its run is the row's `last_run`.
+    ...(["requirements", "questions"] as const).map((check) =>
+      http.post(
+        `/api/tickets/${initial.id}/${check}/:itemId/${check === "requirements" ? "check" : "ask"}`,
+        ({ params }) => {
+          const itemId = Number(params.itemId)
+          itemRunRequests.push({ check, itemId })
+          const rows: (Requirement | Question)[] = detail[check]
+          const target = rows.find((row) => row.id === itemId)
+          if (target === undefined) {
+            return HttpResponse.json({ detail: "Not Found" }, { status: 404 })
+          }
+          if (target.last_run?.status === "running") return HttpResponse.json(detail)
+          const run = makeAutomationRun({ started_at: nextCreatedAt() })
+          detail = {
+            ...detail,
+            [check]: rows.map((row) => (row.id === itemId ? { ...row, last_run: run } : row)),
+          }
+          return HttpResponse.json(detail, { status: 202 })
+        },
+      ),
+    ),
   ]
 
   return {
@@ -717,6 +742,8 @@ export function statefulTicketDetail(
     },
     /** The list named by every `POST .../checks/:check/run` seen, in order. */
     checkRunRequests,
+    /** Every one-row run asked for (`POST .../requirements/:id/check`, `.../questions/:id/ask`). */
+    itemRunRequests,
     /** Parsed bodies of every `POST .../requirements` seen, in order. */
     requirementRequests,
     /** Every `DELETE .../requirements/:id` seen, in order, with its `actor_session_id`. */

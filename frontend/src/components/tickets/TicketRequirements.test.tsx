@@ -18,7 +18,8 @@ import { renderWithProviders } from "@/test/render"
 // "Non-functional". Each row shows the requirement's text, a badge for its latest verdict
 // ("Satisfied", "Partial", "Not satisfied", "Unknown", or "Not checked" when it has none),
 // that check's evidence, and a meta line: "Checked <Eastern time>", "on <short sha>", the
-// session's name and its resume command. Older checks sit in a closed <details> ("N earlier
+// session's name and a button that copies its resume command. A "Check this requirement:
+// <text>" button puts that one row to a session of its own. Older checks sit in a closed <details> ("N earlier
 // checks"). A "Remove requirement: <text>" button takes one off; a form adds one.
 
 const DIRECTORY = "/home/dev/worktrees/0_main"
@@ -159,8 +160,9 @@ describe("TicketRequirements", () => {
     expect(meta).not.toHaveTextContent(sha)
     expect(within(meta).getByText("calm-heron")).toBeVisible()
 
+    // Only the copy icon is shown; the command itself is its title and what it copies.
     const command = `cd ${DIRECTORY} && claude --resume sess-req-9`
-    expect(within(meta).getByText(command).tagName).toBe("CODE")
+    expect(within(meta).queryByText(command)).toBeNull()
     await user.click(within(meta).getByRole("button", { name: "Resume session calm-heron" }))
     expect(await navigator.clipboard.readText()).toBe(command)
   })
@@ -416,5 +418,49 @@ describe("TicketRequirements", () => {
     )
     expect(ticket.checkRunRequests).toEqual(["requirements"])
     expect(ticket.current().check_runs.requirements).toBeNull()
+  })
+
+  it("checks one requirement on its own: the row reads running while the others stay free", async () => {
+    const user = userEvent.setup()
+    const sso = makeRequirement({ text: "Users can sign in with SSO" })
+    const audit = makeRequirement({ text: "Every sign-in is audited" })
+    const ticket = renderRequirements(makeTicketDetail({ id: 7, requirements: [sso, audit] }))
+    const region = await section()
+    const button = within(region).getByRole("button", {
+      name: "Check this requirement: Every sign-in is audited",
+    })
+
+    await user.click(button)
+
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(ticket.itemRunRequests).toEqual([{ check: "requirements", itemId: audit.id }])
+    expect(rowOf("Every sign-in is audited")).toHaveTextContent(/Running, started/)
+    expect(rowOf("Users can sign in with SSO")).not.toHaveTextContent(/Running/)
+    expect(
+      within(region).getByRole("button", { name: "Check this requirement: Users can sign in with SSO" }),
+    ).toBeEnabled()
+    expect(within(region).getByRole("button", { name: "Check requirements" })).toBeEnabled()
+  })
+
+  it("shows a one-requirement run's problem on its row", async () => {
+    renderRequirements(
+      makeTicketDetail({
+        id: 7,
+        requirements: [
+          makeRequirement({
+            text: "Users can sign in with SSO",
+            last_run: makeAutomationRun({
+              status: "finished",
+              finished_at: "2026-09-13T12:05:00Z",
+              problems: ["Requirements check for CON-7: 1 of 1 requirements got no verdict."],
+            }),
+          }),
+        ],
+      }),
+    )
+    await section()
+    expect(within(rowOf("Users can sign in with SSO")).getByRole("alert")).toHaveTextContent(
+      "1 of 1 requirements got no verdict.",
+    )
   })
 })

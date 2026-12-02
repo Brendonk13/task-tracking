@@ -84,6 +84,15 @@ def _detail(ticket_id: int) -> models.Ticket:
     actors.attach_actors(ticket.timeline.all())
     ticket.automation_runs = on_demand.latest_runs(ticket)
     ticket.check_runs = on_demand.latest_check_runs(ticket)
+    target_runs = on_demand.latest_target_runs(ticket)
+    for requirement in ticket.requirements.all():
+        requirement.last_run = target_runs.get(
+            (models.TicketCheck.REQUIREMENTS.value, requirement.id)
+        )
+    for question in ticket.questions.all():
+        question.last_run = target_runs.get(
+            (models.TicketCheck.QUESTIONS.value, question.id)
+        )
     ticket.latest_explanation = diff_explanations.latest_for_ticket(ticket)
     return ticket
 
@@ -478,6 +487,44 @@ def run_check(request, ticket_id: int, check: models.TicketCheck):
         raise HttpError(400, reason)
     _run, started = on_demand.start_or_join(ticket, check)
     return Status(202 if started else 200, _detail(ticket.id))
+
+
+def _run_one(ticket_id: int, check: models.TicketCheck, target_id: int):
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = on_demand.target_refusal(ticket, check, target_id)
+    if reason is not None:
+        raise HttpError(404, reason)
+    _run, started = on_demand.start_or_join(ticket, check, target_id)
+    return Status(202 if started else 200, _detail(ticket.id))
+
+
+@router.post(
+    "/{int:ticket_id}/requirements/{int:requirement_id}/check",
+    response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
+)
+def check_requirement(request, ticket_id: int, requirement_id: int):
+    """Check this one requirement now, in a session of its own.
+
+    ``run_check`` for ``requirements``, narrowed to one row: the verdict joins that
+    requirement's history the same way, with the session, commit and time. The run
+    is single flight per requirement, apart from the whole-list run, and is shown as
+    the requirement's ``last_run``. 202 when this call started it, 200 when it joined
+    one going; 404 when the ticket has no such requirement.
+    """
+    return _run_one(ticket_id, models.TicketCheck.REQUIREMENTS, requirement_id)
+
+
+@router.post(
+    "/{int:ticket_id}/questions/{int:question_id}/ask",
+    response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
+)
+def ask_question(request, ticket_id: int, question_id: int):
+    """Ask this one question now, in a session of its own.
+
+    ``run_check`` for ``questions``, narrowed to one row; see ``check_requirement``.
+    The run is shown as the question's ``last_run``.
+    """
+    return _run_one(ticket_id, models.TicketCheck.QUESTIONS, question_id)
 
 
 @router.get("/{int:ticket_id}", response=schemas.TicketDetail)

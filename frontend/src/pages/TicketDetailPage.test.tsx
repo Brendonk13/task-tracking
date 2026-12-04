@@ -39,17 +39,17 @@ type PullRequestItem = components["schemas"]["PullRequestItem"]
 
 // The page reads the ticket id from the `/tickets/:id` route param, so it is rendered
 // inside a matching <Route>; App.tsx wiring is not under test here.
-function renderDetail(id: number) {
+// Pass `tab` to open a tab other than Ticket, as a `?tab=…` link does.
+function renderDetail(id: number, tab?: string) {
   return renderWithProviders(
     <Routes>
       <Route path="/tickets/:id" element={<TicketDetailPage />} />
     </Routes>,
-    { route: `/tickets/${id}` },
+    { route: tab === undefined ? `/tickets/${id}` : `/tickets/${id}?tab=${tab}` },
   )
 }
 
-// Header convention: the ticket title is the page's only level-1 heading. Description,
-// priority, status chip, project tag and label tags are plain visible text (Badges for
+// Header convention: the ticket title is the page's only level-1 heading. Priority, status chip, project tag and label tags are plain visible text (Badges for
 // the chips/tags); tests find them with getByText, no aria-labels required.
 describe("TicketDetailPage", () => {
   // The status form lists the statuses from GET /api/statuses; default to the built-ins so
@@ -58,7 +58,7 @@ describe("TicketDetailPage", () => {
     server.use(statusesHandler())
   })
 
-  it("shows title, description, priority, current status, project tag and label tags", async () => {
+  it("shows title, priority, current status, project tag and label tags, but not the description", async () => {
     server.use(
       ticketDetailHandler(
         makeTicketDetail({
@@ -75,7 +75,8 @@ describe("TicketDetailPage", () => {
     renderDetail(7)
 
     expect(await screen.findByRole("heading", { level: 1, name: "Fix login" })).toBeInTheDocument()
-    expect(screen.getByText("Users get 500 on login")).toBeInTheDocument()
+    // The description lives on Linear, so the page leaves it out.
+    expect(screen.queryByText("Users get 500 on login")).toBeNull()
     expect(screen.getByText(/^high$/i)).toBeInTheDocument()
     expect(screen.getByText("blocked")).toBeInTheDocument()
     expect(screen.getByText("backend")).toBeInTheDocument()
@@ -1066,27 +1067,19 @@ describe("TicketDetailPage", () => {
     expect(screen.queryByRole("list", { name: /sub-tickets/i })).not.toBeInTheDocument()
   })
 
-  // The two lists a session can be asked about sit after the sub-tickets and before the tasks;
-  // what each section does is tested beside its component.
-  it("shows the requirements and questions after the sub-tickets and before the tasks", async () => {
-    server.use(
-      ticketDetailHandler(
-        makeTicketDetail({ id: 7, title: "Fix login", children: [makeTicket({ id: 8 })] }),
-      ),
-    )
-    renderDetail(7)
+  // The two lists a session can be asked about share a tab, questions first; what each section
+  // does is tested beside its component.
+  it("shows the questions then the requirements on their own tab", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
+    renderDetail(7, "questions")
 
-    const order = [
-      await screen.findByRole("region", { name: "Sub-tickets" }),
-      screen.getByRole("region", { name: "Requirements" }),
-      screen.getByRole("region", { name: "Questions" }),
-      screen.getByRole("region", { name: "Tasks" }),
-    ]
-    for (let index = 1; index < order.length; index++) {
-      expect(
-        order[index - 1]!.compareDocumentPosition(order[index]!) & Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy()
-    }
+    const questions = await screen.findByRole("region", { name: "Questions" })
+    const requirements = screen.getByRole("region", { name: "Requirements" })
+    expect(
+      questions.compareDocumentPosition(requirements) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(screen.queryByRole("region", { name: "Tasks" })).toBeNull()
+    expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
   })
 })
 
@@ -1121,7 +1114,7 @@ describe("TicketDetailPage tasks", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Ship tasks" })
     const list = screen.getByRole("list", { name: /^tasks$/i })
@@ -1144,7 +1137,7 @@ describe("TicketDetailPage tasks", () => {
 
   it("shows an empty message and no dependency picker when the ticket has no tasks", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Fix login" })
     expect(screen.getByText("No tasks yet.")).toBeInTheDocument()
@@ -1163,7 +1156,7 @@ describe("TicketDetailPage tasks", () => {
       }),
     )
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Ship tasks" })
     await user.type(screen.getByRole("textbox", { name: /new task/i }), "Expose the API")
@@ -1197,7 +1190,7 @@ describe("TicketDetailPage tasks", () => {
       }),
     )
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Ship tasks" })
     await user.selectOptions(
@@ -1248,7 +1241,7 @@ describe("TicketDetailPage tasks", () => {
       }),
     ])
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Ship tasks" })
     expect(requests).not.toContain("/api/tasks/1")
@@ -1276,7 +1269,7 @@ describe("TicketDetailPage tasks", () => {
       ),
       ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })),
     )
-    renderDetail(7)
+    renderDetail(7, "tasks")
 
     await screen.findByRole("heading", { level: 1, name: "Fix login" })
     await user.type(screen.getByRole("textbox", { name: /new task/i }), "Expose the API")
@@ -1334,7 +1327,7 @@ describe("TicketDetailPage automations", () => {
 
   it("shows both schedules off at their default expressions, and the brief with no schedule", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const section = await automationsSection()
     expect(within(section).getAllByRole("checkbox")).toHaveLength(2)
@@ -1369,7 +1362,7 @@ describe("TicketDetailPage automations", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("PR comment triage")
     expect(within(row).getByRole("checkbox", { name: "PR comment triage" })).toBeChecked()
@@ -1389,7 +1382,7 @@ describe("TicketDetailPage automations", () => {
       nextRuns: () => [TODAY_5PM, TODAY_6PM, TOMORROW_9AM],
     })
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("Diff explanations")
     await user.click(within(row).getByRole("checkbox", { name: "Diff explanations" }))
@@ -1403,7 +1396,9 @@ describe("TicketDetailPage automations", () => {
     expect(nextRunLines(row)[0]).toBe("Next run at 5:00 PM EST")
     expect(within(row).getByRole("checkbox", { name: "Diff explanations" })).toBeChecked()
     expect(within(await scheduleRow("PR comment triage")).getByRole("checkbox")).not.toBeChecked()
-    const timeline = screen.getByRole("list", { name: /timeline/i })
+    // The change is recorded on the timeline, on the Ticket tab.
+    await user.click(screen.getByRole("tab", { name: "Ticket" }))
+    const timeline = await screen.findByRole("list", { name: /timeline/i })
     const [event] = within(timeline).getAllByRole("listitem")
     expect(event).toHaveAttribute("data-kind", "field_change")
     expect(event).toHaveTextContent("human turned on diff explanations (0 * * * *)")
@@ -1421,7 +1416,7 @@ describe("TicketDetailPage automations", () => {
       }),
     )
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("PR comment triage")
     expect(nextRunLines(row)).toHaveLength(3)
@@ -1442,7 +1437,7 @@ describe("TicketDetailPage automations", () => {
     const user = userEvent.setup()
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("PR comment triage")
     const field = within(row).getByRole("textbox", { name: "Cron schedule for PR comment triage" })
@@ -1491,7 +1486,7 @@ describe("TicketDetailPage automations", () => {
       answerCron: (_automation, cron) => (cron.startsWith("61") ? { refuse: "bad minute" } : undefined),
     })
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("Diff explanations")
     const field = within(row).getByRole("textbox", { name: "Cron schedule for Diff explanations" })
@@ -1536,7 +1531,7 @@ describe("TicketDetailPage automations", () => {
       },
     )
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await scheduleRow("PR comment triage")
     expect(nextRunLines(row)[0]).toBe("Next run at 5:00 PM EST")
@@ -1563,7 +1558,7 @@ describe("TicketDetailPage automations", () => {
     vi.setSystemTime(NOW)
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     await scheduleRow("PR comment triage")
     await act(() => vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000))
@@ -1636,7 +1631,7 @@ describe("TicketDetailPage run automation now", () => {
 
   it("offers a Run now button for every automation, and none has run yet", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const section = await screen.findByRole("region", { name: "Automations" })
     for (const label of ["Ticket brief", "PR comment triage", "Diff explanations"]) {
@@ -1653,7 +1648,7 @@ describe("TicketDetailPage run automation now", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("Ticket brief")
     expect(screen.queryByRole("link", { name: /open brief/i })).toBeNull()
@@ -1709,7 +1704,7 @@ describe("TicketDetailPage run automation now", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const briefRow = await automationRow("Ticket brief")
     expect(within(briefRow).getByRole("alert")).toHaveTextContent(
@@ -1747,7 +1742,7 @@ describe("TicketDetailPage run automation now", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("PR comment triage")
     const shown = within(row).getByText(command)
@@ -1764,7 +1759,7 @@ describe("TicketDetailPage run automation now", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, title: "Fix login" }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("Ticket brief")
     await user.click(within(row).getByRole("button", { name: "Run Ticket brief now" }))
@@ -1811,7 +1806,7 @@ describe("TicketDetailPage run automation now", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("PR comment triage")
     expect(row).toHaveTextContent(/last run .* · nothing to triage/i)
@@ -1841,7 +1836,7 @@ describe("TicketDetailPage run automation now", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("Diff explanations")
     const commands = within(row)
@@ -1863,7 +1858,7 @@ describe("TicketDetailPage run automation now", () => {
       refuseRun: () => "This ticket has no open pull request to triage.",
     })
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("PR comment triage")
     await user.click(within(row).getByRole("button", { name: "Run PR comment triage now" }))
@@ -1896,7 +1891,7 @@ describe("TicketDetailPage run automation now", () => {
         }),
       ),
     )
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const row = await automationRow("Diff explanations")
     const view = within(row).getByRole("link", { name: /view latest explanation/i })
@@ -1939,7 +1934,7 @@ describe("TicketDetailPage brief sections", () => {
 
   it("offers a Run button per section and no View link until one is written", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7, linear_identifier: "CON-7" })))
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const list = await sectionsList()
     const rows = within(list).getAllByRole("listitem")
@@ -1962,7 +1957,7 @@ describe("TicketDetailPage brief sections", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, linear_identifier: "CON-7" }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const list = await sectionsList()
     const button = within(list).getByRole("button", { name: "Run Bug report brief now" })
@@ -2003,7 +1998,7 @@ describe("TicketDetailPage brief sections", () => {
     const user = userEvent.setup()
     const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, linear_identifier: null }))
     server.use(...ticket.handlers)
-    renderDetail(7)
+    renderDetail(7, "settings")
 
     const list = await sectionsList()
     const button = within(list).getByRole("button", { name: "Run API calls brief now" })
@@ -2023,22 +2018,21 @@ describe("TicketDetailPage custom prompt", () => {
     server.use(statusesHandler())
   })
 
-  it("shows the custom prompt section after the automations", async () => {
+  it("shows the custom prompt section on the Ticket tab, before the status form", async () => {
     server.use(ticketDetailHandler(makeTicketDetail({ id: 7 })))
     renderDetail(7)
 
-    const automations = await screen.findByRole("region", { name: "Automations" })
-    const prompt = screen.getByRole("region", { name: "Custom prompt" })
-    expect(
-      automations.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
+    const prompt = await screen.findByRole("region", { name: "Custom prompt" })
+    const status = screen.getByRole("region", { name: "Change status" })
+    expect(prompt.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(within(prompt).getByRole("button", { name: "Start session" })).toBeDisabled()
   })
 })
 
-// Tabs convention: below the header, a tab list named "Ticket sections" with "Overview" (every
-// section above) and "Comment triage". The open tab is in the URL as `?tab=comments`; Overview,
-// the default, leaves the param off.
+// Tabs convention: below the header, a tab list named "Ticket sections" with "Ticket" (status,
+// timeline, comments, and every section without a tab of its own), "Questions & requirements",
+// "Settings" (the automations), "Tasks" and "Comment triage". The open tab is in the URL as
+// `?tab=questions|settings|tasks|comments`; Ticket, the default, leaves the param off.
 describe("TicketDetailPage tabs", () => {
   beforeEach(() => {
     server.use(statusesHandler())
@@ -2056,7 +2050,7 @@ describe("TicketDetailPage tabs", () => {
     )
   }
 
-  it("opens on Overview, and switches to the comment triage, keeping the choice in the URL", async () => {
+  it("opens on Ticket, and switches to the comment triage, keeping the choice in the URL", async () => {
     const user = userEvent.setup()
     const requests = recordRequests()
     server.use(
@@ -2077,7 +2071,7 @@ describe("TicketDetailPage tabs", () => {
     renderDetailAt("/tickets/7")
 
     await screen.findByRole("heading", { level: 1, name: "Fix login" })
-    expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true")
+    expect(screen.getByRole("tab", { name: "Ticket" })).toHaveAttribute("aria-selected", "true")
     expect(screen.getByRole("region", { name: "Timeline" })).toBeInTheDocument()
     // The comments are read only once their tab is opened.
     expect(requests).not.toContain("/api/tickets/7/comment-triage")
@@ -2088,7 +2082,7 @@ describe("TicketDetailPage tabs", () => {
     expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
     expect(currentLocation().params.get("tab")).toBe("comments")
 
-    await user.click(screen.getByRole("tab", { name: "Overview" }))
+    await user.click(screen.getByRole("tab", { name: "Ticket" }))
     expect(screen.getByRole("region", { name: "Timeline" })).toBeInTheDocument()
     expect(currentLocation().search).toBe("")
   })
@@ -2103,5 +2097,36 @@ describe("TicketDetailPage tabs", () => {
     expect(await screen.findByText("No pull requests are linked to this ticket.")).toBeInTheDocument()
     expect(screen.getByRole("tab", { name: "Comment triage" })).toHaveAttribute("aria-selected", "true")
     expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
+  })
+
+  it.each([
+    ["Questions & requirements", "questions", "Questions"],
+    ["Settings", "settings", "Automations"],
+    ["Tasks", "tasks", "Tasks"],
+  ])("the %s tab holds its sections, and only those", async (name, param, region) => {
+    const user = userEvent.setup()
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
+    renderDetailAt("/tickets/7")
+
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    expect(screen.queryByRole("region", { name: region })).toBeNull()
+
+    await user.click(screen.getByRole("tab", { name }))
+
+    expect(await screen.findByRole("region", { name: region })).toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
+    expect(currentLocation().params.get("tab")).toBe(param)
+  })
+
+  it("keeps the status form, timeline, comments, pull requests and custom prompt on the Ticket tab", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })))
+    renderDetailAt("/tickets/7")
+
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    expect(screen.getByRole("region", { name: "Change status" })).toBeInTheDocument()
+    expect(screen.getByRole("region", { name: "Timeline" })).toBeInTheDocument()
+    expect(screen.getByRole("textbox", { name: "Comment" })).toBeInTheDocument()
+    expect(screen.getByRole("region", { name: "Custom prompt" })).toBeInTheDocument()
+    expect(await screen.findByText("No pull requests.")).toBeInTheDocument()
   })
 })

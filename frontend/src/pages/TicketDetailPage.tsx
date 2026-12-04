@@ -33,9 +33,9 @@ import { formatRelativeTime } from "@/lib/time"
 const OTHER_STATUS = "__other__"
 
 /** The page's tabs; the URL names any but the first as `?tab=…`, so a link can open it. */
-const TABS = ["overview", "comments"] as const
+const TABS = ["ticket", "questions", "settings", "tasks", "comments"] as const
 type Tab = (typeof TABS)[number]
-const DEFAULT_TAB: Tab = "overview"
+const DEFAULT_TAB: Tab = "ticket"
 
 function isTab(value: string | null): value is Tab {
   return TABS.some((tab) => tab === value)
@@ -368,29 +368,36 @@ export function TicketDetailPage() {
           ))}
         </div>
         <TicketWorkingDirectory ticket={ticket} />
-        {ticket.description !== "" && (
-          <p className="text-sm text-foreground/90 whitespace-pre-wrap">{ticket.description}</p>
-        )}
       </header>
 
       <Tabs value={tab} onValueChange={setTab} className="gap-6">
-        <TabsList aria-label="Ticket sections">
-          <TabsTrigger value="overview">Overview</TabsTrigger>
+        <TabsList aria-label="Ticket sections" className="max-w-full overflow-x-auto">
+          <TabsTrigger value="ticket">Ticket</TabsTrigger>
+          <TabsTrigger value="questions">Questions &amp; requirements</TabsTrigger>
+          <TabsTrigger value="settings">Settings</TabsTrigger>
+          <TabsTrigger value="tasks">Tasks</TabsTrigger>
           <TabsTrigger value="comments">Comment triage</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="overview" className="flex flex-col gap-6">
-          {ticket.children.length > 0 && <SubTickets items={ticket.children} />}
-
-          <TicketRequirements ticket={ticket} />
-
+        <TabsContent value="questions" className="flex flex-col gap-6">
           <TicketQuestions ticket={ticket} />
 
+          <TicketRequirements ticket={ticket} />
+        </TabsContent>
+
+        <TabsContent value="settings" className="flex flex-col gap-6">
+          <TicketAutomations ticket={ticket} />
+        </TabsContent>
+
+        <TabsContent value="tasks" className="flex flex-col gap-6">
           <TaskList ticket={ticket} />
+        </TabsContent>
+
+        {/* Everything without a tab of its own lives here, beside the status and timeline. */}
+        <TabsContent value="ticket" className="flex flex-col gap-6">
+          {ticket.children.length > 0 && <SubTickets items={ticket.children} />}
 
           <PullRequestList ticket={ticket} />
-
-          <TicketAutomations ticket={ticket} />
 
           <TicketPrompt ticket={ticket} />
 

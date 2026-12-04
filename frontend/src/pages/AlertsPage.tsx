@@ -1,4 +1,5 @@
-import { Link, useSearchParams } from "react-router-dom";
+import type { MouseEvent } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { CheckCheck, ExternalLink, EyeOff } from "lucide-react";
 import { useAlerts, useHideAlert, useViewAllAlerts } from "@/api/hooks/alerts";
 import { usePullRequests } from "@/api/hooks/pull-requests";
@@ -13,10 +14,40 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import type { components } from "@/api/schema.d.ts";
 import { formatRelativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
+type Alert = components["schemas"]["Alert"];
+
+/**
+ * Where clicking an alert's row takes you, or `undefined` when the row is not clickable.
+ *
+ * A comment triage alert is a ticket waiting on a human review of its PR comments, so it
+ * opens the ticket straight on the "Comment triage" tab, where those judgements are.
+ */
+function alertDestination(alert: Alert): string | undefined {
+  if (alert.kind === "pr_triaged" && alert.ticket !== null) {
+    return `/tickets/${alert.ticket.id}?tab=comments`;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a click on a clickable row was meant for the row itself.
+ *
+ * The row holds its own links and buttons (ticket, PR, resume, hide), which keep doing
+ * what they do. React also bubbles clicks out of portals (the resume dialog), so a click
+ * whose target is not inside the row in the DOM is not the row's either.
+ */
+function isRowClick(event: MouseEvent<HTMLTableRowElement>): boolean {
+  const target = event.target as Element;
+  if (!event.currentTarget.contains(target)) return false;
+  return target.closest("a, button, input, select, textarea, [role='dialog']") === null;
+}
+
 export function AlertsPage() {
+  const navigate = useNavigate();
   // The hidden log lives at ?view=hidden, so it can be linked to and survives a reload.
   const [searchParams, setSearchParams] = useSearchParams();
   const showHidden = searchParams.get("view") === "hidden";
@@ -128,11 +159,23 @@ export function AlertsPage() {
                   : urlByPullRequestId.get(alert.pull_request.id);
               // Unviewed alerts stand out; viewed ones stay listed but recede.
               const unviewed = alert.viewed_at === null;
+              const destination = alertDestination(alert);
               return (
                 <TableRow
                   key={alert.id}
                   data-viewed={unviewed ? "false" : "true"}
-                  className={cn(!unviewed && "text-muted-foreground")}
+                  className={cn(
+                    !unviewed && "text-muted-foreground",
+                    destination !== undefined && "cursor-pointer",
+                  )}
+                  // The message below is the keyboard-reachable link; the row just widens the target.
+                  onClick={
+                    destination === undefined
+                      ? undefined
+                      : (event) => {
+                          if (isRowClick(event)) navigate(destination);
+                        }
+                  }
                 >
                   <TableCell className="font-mono text-xs text-muted-foreground">
                     <span className="inline-flex items-center gap-2">
@@ -147,7 +190,16 @@ export function AlertsPage() {
                     </span>
                   </TableCell>
                   <TableCell className={cn(unviewed && "font-medium")}>
-                    {alert.message}
+                    {destination === undefined ? (
+                      alert.message
+                    ) : (
+                      <Link
+                        to={destination}
+                        className="underline-offset-4 hover:underline"
+                      >
+                        {alert.message}
+                      </Link>
+                    )}
                   </TableCell>
                   <TableCell>
                     {alert.ticket !== null && (

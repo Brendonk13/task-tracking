@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw"
 import { screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
+import { Route, Routes } from "react-router-dom"
 import type { components } from "@/api/schema.d.ts"
 import { AlertsPage } from "@/pages/AlertsPage"
 import {
@@ -11,6 +12,7 @@ import {
   recordRequests,
   statefulAlerts,
 } from "@/test/handlers"
+import { currentLocation, LocationProbe } from "@/test/location"
 import { server } from "@/test/msw"
 import { renderWithProviders } from "@/test/render"
 
@@ -149,6 +151,68 @@ describe("AlertsPage", () => {
       within(triagedRow).getByRole("button", { name: "Resume session cool-willow" }),
     ).toBeInTheDocument()
     expect(screen.getAllByRole("button", { name: /^Resume session/ })).toHaveLength(1)
+  })
+
+  // Comment triage convention: a pr_triaged alert with a ticket is clickable anywhere on its
+  // row and opens that ticket on its "Comment triage" tab (/tickets/<id>?tab=comments). The
+  // message is a real link there too, so the keyboard can reach it. The row's own links and
+  // buttons keep their own behaviour, and other kinds of alert are not clickable.
+  it("clicking a comment triage alert opens its ticket on the comment triage tab", async () => {
+    const user = userEvent.setup()
+    const prTriaged = makeAlert({
+      id: 1,
+      kind: "pr_triaged",
+      message: "PR #42 triaged: 3 comments judged, waiting on a human review",
+      ticket: { id: 7, title: "Fix the login redirect" },
+      pull_request: { id: 101, number: 42 },
+    })
+    const newTicket = makeAlert({
+      id: 2,
+      kind: "new_ticket",
+      message: "CON-9 Import Linear issues",
+      ticket: { id: 9, title: "Import Linear issues" },
+    })
+    const requests = recordRequests()
+    server.use(
+      alertsHandler([prTriaged, newTicket]),
+      http.get("/api/pull-requests", () => HttpResponse.json([makePullRequest(101, 42)])),
+      http.post("/api/alerts/:id/hide", () => HttpResponse.json({ ...prTriaged, hidden_at: "x" })),
+    )
+    renderWithProviders(
+      <>
+        <Routes>
+          <Route path="/alerts" element={<AlertsPage />} />
+          <Route path="/tickets/:id" element={<p>ticket page</p>} />
+        </Routes>
+        <LocationProbe />
+      </>,
+      { route: "/alerts" },
+    )
+
+    await screen.findByText(prTriaged.message)
+    const triagedRow = screen.getByRole("row", { name: /triaged/i })
+    expect(within(triagedRow).getByRole("link", { name: prTriaged.message })).toHaveAttribute(
+      "href",
+      "/tickets/7?tab=comments",
+    )
+
+    // A row of another kind is not clickable, and its message is plain text.
+    const newTicketRow = screen.getByRole("row", { name: /CON-9/ })
+    expect(within(newTicketRow).queryByRole("link", { name: newTicket.message })).toBeNull()
+    await user.click(within(newTicketRow).getByText("new_ticket"))
+    expect(currentLocation().pathname).toBe("/alerts")
+
+    // The row's own Hide button hides; it does not navigate.
+    await user.click(within(triagedRow).getByRole("button", { name: "Hide" }))
+    await waitFor(() =>
+      expect(requests).toContain("/api/alerts/1/hide"),
+    )
+    expect(currentLocation().pathname).toBe("/alerts")
+
+    // Anywhere else on the row (here, the kind) opens the ticket's comment triage.
+    await user.click(within(triagedRow).getByText("pr_triaged"))
+    expect(currentLocation().pathname).toBe("/tickets/7")
+    expect(currentLocation().params.get("tab")).toBe("comments")
   })
 
   // Hide convention: every row in the main view carries a control whose accessible name is

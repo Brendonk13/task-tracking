@@ -250,6 +250,21 @@ def test_a_scheduled_triage_keeps_each_judgement_on_its_comment(
 # ---- reading the tab ----
 
 
+def test_only_github_users_and_devin_are_triaged(github_user):
+    """Bots other than Devin post status, not review, so nothing triages them."""
+    pull_request = make_pr(None)
+    human = make_comment(pull_request, 1)
+    devin = make_comment(
+        pull_request, 2, kind="review", author="devin-ai-integration[bot]", is_bot=True
+    )
+    for github_id, bot in enumerate(
+        ["github-actions[bot]", "linear[bot]", "datadog[bot]"], start=3
+    ):
+        make_comment(pull_request, github_id, kind="issue_comment", author=bot, is_bot=True)
+
+    assert [c.id for c in triage.pending_comments(pull_request)] == [human.id, devin.id]
+
+
 def test_unknown_ticket_is_404(client):
     assert client.get("/tickets/999/comment-triage").status_code == 404
 

@@ -725,10 +725,25 @@ def thread_root(comment: models.PRComment, by_github_id: dict[int, models.PRComm
     return comment
 
 
+# The one bot whose comments are review worth judging. Its login is
+# ``devin-ai-integration[bot]``; a prefix keeps a renamed Devin app in.
+TRIAGED_BOT_PREFIX = "devin-ai"
+
+
+def from_a_reviewer(comment: models.PRComment) -> bool:
+    """Whether a comment is review a person would answer: a human's, or Devin's.
+
+    Other bots (CI, Linear, Datadog) post status, not questions, so triaging them only
+    makes tasks nobody owes.
+    """
+    return not comment.is_bot or comment.author.startswith(TRIAGED_BOT_PREFIX)
+
+
 def pending_comments(pull_request: models.PullRequest) -> list[models.PRComment]:
     """The comments on a PR that are still waiting on its author.
 
-    Waiting means three things. Nobody here has triaged it yet, so a schedule firing over
+    Waiting means four things. It is from a reviewer — a GitHub user or Devin, not some
+    other bot (``from_a_reviewer``). Nobody here has triaged it yet, so a schedule firing over
     unchanged work starts nothing. It was not written by the configured user — their own comments
     are the answers, not the questions. And the thread it hangs in does not end in one
     of the user's comments: once he has replied, the reviewer's comment is settled, and
@@ -744,6 +759,7 @@ def pending_comments(pull_request: models.PullRequest) -> list[models.PRComment]
         comment
         for comment in comments
         if comment.triaged_at is None
+        and from_a_reviewer(comment)
         and comment.author != settings.GITHUB_USER
         and last_in_thread[thread_root(comment, by_github_id).github_id].author
         != settings.GITHUB_USER

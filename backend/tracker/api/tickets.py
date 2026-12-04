@@ -12,11 +12,13 @@ from ninja.errors import HttpError
 from ninja.responses import Status
 
 from tracker import models, schemas
-from tracker.integrations import linear
+from tracker.integrations import github, linear
 from tracker.services import (
     actors,
     automations,
     changes,
+    comment_fixes,
+    comment_triage,
     diff_explanations,
     linear_import,
     on_demand,
@@ -60,7 +62,8 @@ def _detail(ticket_id: int) -> models.Ticket:
 
     The last on-demand run of each automation and the newest diff explanation are not
     relations of the ticket row, so they are looked up here and attached, the way the
-    timeline's actors are.
+    timeline's actors are. So are the brief sections, keyed by section (the reverse
+    relation itself keeps its name for the queryset), and the newest custom prompts.
     """
     ticket = get_object_or_404(
         _tickets().select_related("parent", "brief").prefetch_related(
@@ -68,6 +71,7 @@ def _detail(ticket_id: int) -> models.Ticket:
             Prefetch("children", queryset=_tickets().order_by("created_at", "id")),
             Prefetch("tasks", queryset=task_service.queryset().order_by("created_at", "id")),
             "pull_requests",
+            "brief_sections",
             # Each row's history comes with its session, which the page names and
             # offers to resume.
             Prefetch(
@@ -84,6 +88,12 @@ def _detail(ticket_id: int) -> models.Ticket:
     actors.attach_actors(ticket.timeline.all())
     ticket.automation_runs = on_demand.latest_runs(ticket)
     ticket.check_runs = on_demand.latest_check_runs(ticket)
+    ticket.brief_section_runs = on_demand.latest_section_runs(ticket)
+    written = {row.section: row for row in ticket.brief_sections.all()}
+    ticket.brief_sections_by_name = {
+        section.value: written.get(section.value) for section in models.BriefSection
+    }
+    ticket.prompt_runs = on_demand.prompt_runs(ticket)
     target_runs = on_demand.latest_target_runs(ticket)
     for requirement in ticket.requirements.all():
         requirement.last_run = target_runs.get(
@@ -195,7 +205,13 @@ def import_tickets(request, payload: schemas.TicketImportIn):
     for new tickets only.
     """
     switches = _automation_switches(payload.automations)
-    actor = actors.require_actor(payload.actor_session_id) if switches else None
+    # Named or not, the actor is checked: the PRs Linear lists on an issue are linked in
+    # their name even when no schedule is switched on (no name is the person's own).
+    actor = (
+        actors.require_actor(payload.actor_session_id)
+        if payload.actor_session_id is not None
+        else None
+    )
     working_directory = _working_directory(payload.working_directory)
     if not settings.LINEAR_API_KEY:
         raise HttpError(400, "LINEAR_API_KEY is not set, so Linear cannot be asked.")
@@ -208,6 +224,7 @@ def import_tickets(request, payload: schemas.TicketImportIn):
                 switches=switches,
                 actor=actor,
                 working_directory=working_directory,
+                gh_client=github.GhClient(),
             )
     except linear.LinearError as error:
         raise HttpError(502, f"Linear could not be asked: {error}")
@@ -395,6 +412,134 @@ def run_automation(request, ticket_id: int, automation: models.Automation):
         raise HttpError(400, reason)
     _run, started = on_demand.start_or_join(ticket, automation)
     return Status(202 if started else 200, _detail(ticket.id))
+
+
+@router.post(
+    "/{int:ticket_id}/brief-sections/{section}/run",
+    response={200: schemas.TicketDetail, 202: schemas.TicketDetail},
+)
+def run_brief_section(request, ticket_id: int, section: models.BriefSection):
+    """Write one tab of this ticket's brief now, in a session of its own.
+
+    ``section`` is ``brief_background``, ``brief_bug_report``, ``brief_api_calls`` or
+    ``brief_next_steps``. The session is the full brief's (same tools, same checkout),
+    told to write only that tab, into files named for it, so the full brief and the
+    other sections are left as they are. The page is then served by
+    ``GET /tickets/{id}/brief-sections/{section}``.
+
+    It runs as ``run_automation`` does: 202 when this call started it, 200 when one was
+    already going for this ticket and section and the call joined it, and the answer
+    is the ticket, whose ``brief_section_runs`` shows the run. 400, with the reason as
+    ``detail``, for a ticket with no Linear issue.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = on_demand.refusal(ticket, section)
+    if reason is not None:
+        raise HttpError(400, reason)
+    _run, started = on_demand.start_or_join(ticket, section)
+    return Status(202 if started else 200, _detail(ticket.id))
+
+
+@router.get("/{int:ticket_id}/brief-sections/{section}", include_in_schema=False)
+def get_brief_section(request, ticket_id: int, section: models.BriefSection):
+    """Serve the HTML a session wrote for one section of this ticket's brief.
+
+    A page, not JSON, so it is kept out of the OpenAPI document as the full brief is
+    (``get_brief``); and like it, a row whose file has gone answers 404.
+    """
+    row = get_object_or_404(
+        models.TicketBriefSection, ticket_id=ticket_id, section=section
+    )
+    try:
+        html = Path(row.html_path).read_bytes()
+    except OSError:
+        raise HttpError(404, "no such brief section for this ticket")
+    return HttpResponse(html, content_type="text/html; charset=utf-8")
+
+
+@router.post("/{int:ticket_id}/prompts", response={202: schemas.TicketDetail})
+def start_prompt(request, ticket_id: int, payload: schemas.TicketPromptIn):
+    """Start a Claude Code session on this ticket with the prompt a person typed.
+
+    The prompt is handed over verbatim, in the ticket's working directory, and the
+    session may act on it: edit and commit there, push, use ``gh`` and Linear. Slack,
+    Notion, Datadog and LaunchDarkly are read-only to it (``services.custom_prompts``).
+
+    Every call starts a new run — two prompts are two requests, so nothing is joined —
+    and answers 202 with the ticket, whose ``prompt_runs`` lists it first. 400, with
+    the reason as ``detail``, for a blank prompt or a ticket whose working directory is
+    not set or not a directory: a custom prompt never runs in the shared checkout.
+
+    Like the other buttons, this is a request to the tracker: no actor is named and no
+    timeline entry is written.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = on_demand.prompt_refusal(ticket, payload.prompt)
+    if reason is not None:
+        raise HttpError(400, reason)
+    on_demand.start_prompt(ticket, payload.prompt)
+    return Status(202, _detail(ticket.id))
+
+
+@router.get("/{int:ticket_id}/comment-triage", response=schemas.TicketCommentTriage)
+def get_comment_triage(request, ticket_id: int):
+    """Every review comment on this ticket's pull requests, with its triage and its fix.
+
+    One card per conversation: an inline thread is its first comment with the rest as
+    ``replies``, and a comment on the PR or a review note is a card of its own.
+    Conversations the user (``GITHUB_USER``) started are left out. Each card carries
+    the code it is about (``diff_hunk``), what the triage session concluded about it,
+    and the newest attempt to fix it. Read from what is stored: nothing here asks
+    GitHub or starts a session.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    return comment_triage.ticket_comment_triage(ticket)
+
+
+@router.post("/{int:ticket_id}/comment-triage/refresh", response=schemas.TicketCommentTriage)
+def refresh_comment_triage(request, ticket_id: int):
+    """Re-read this ticket's open pull requests from GitHub, then answer with the tab.
+
+    New comments, and the code of comments stored before it was kept, show up without
+    waiting for the next triage. Nothing is judged and no session starts. 502, with
+    what ``gh`` said as ``detail``, when a PR could not be read; whatever the other PRs
+    gave is kept either way.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    problems = comment_triage.refresh_from_github(ticket, github.GhClient())
+    if problems:
+        raise HttpError(502, " ".join(problems))
+    return comment_triage.ticket_comment_triage(ticket)
+
+
+@router.post("/{int:ticket_id}/comment-fixes", response={202: schemas.TicketCommentTriage})
+def start_comment_fixes(request, ticket_id: int, payload: schemas.CommentFixIn):
+    """Start a session that fixes these review comments, then pushes and replies.
+
+    The comments (``TriageComment.id``) must be on one open pull request of this ticket
+    and not the user's own. The session runs on ``model`` in the ticket's working
+    directory, which must be on that PR's branch; it makes one commit per comment,
+    pushes, and replies on each fixed comment with the commit's SHA. A comment it
+    judges needs no change is skipped, with no commit and no reply.
+
+    202 with the tab, whose cards show the new fixes ``running``. 400, with the reason
+    as ``detail``, when the fix cannot start (see ``comment_fixes.fix_refusal``). 409
+    when a fix session is already running on this ticket: two sessions cannot commit
+    in one checkout at once.
+
+    Like the other buttons, this is a request to the tracker: no actor is named and no
+    timeline entry is written.
+    """
+    ticket = get_object_or_404(models.Ticket, id=ticket_id)
+    reason = comment_fixes.fix_refusal(ticket, payload.comment_ids, payload.model)
+    if reason is not None:
+        raise HttpError(400, reason)
+    comments = comment_fixes.selected_comments(ticket, payload.comment_ids)
+    try:
+        comment_fixes.start_fix(ticket, comments, payload.model)
+    except comment_fixes.FixAlreadyRunning as error:
+        raise HttpError(409, str(error))
+    return Status(202, comment_triage.ticket_comment_triage(ticket))
 
 
 @router.post("/{int:ticket_id}/requirements", response={201: schemas.TicketDetail})

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from ninja import Schema
 from pydantic import Field, field_validator, model_validator
@@ -9,6 +9,7 @@ from tracker.models import (
     FINISHED_TASK_STATES,
     AlertKind,
     Automation,
+    BriefSection,
     CommitRangeExplanationStatus,
     CronRunKind,
     CronRunStatus,
@@ -22,6 +23,7 @@ from tracker.models import (
     TaskHistoryKind,
     TaskState,
     TicketCheck,
+    TicketPrompt,
     TimelineKind,
 )
 from tracker.services import actors, automations, tags
@@ -513,6 +515,65 @@ class TicketCheckRuns(Schema):
     questions: AutomationRun | None
 
 
+class TicketBriefSectionRuns(Schema):
+    """The newest on-demand run of each ``BriefSection`` on a ticket; null if never run."""
+
+    brief_background: AutomationRun | None
+    brief_bug_report: AutomationRun | None
+    brief_api_calls: AutomationRun | None
+    brief_next_steps: AutomationRun | None
+
+
+class TicketBriefSectionRef(Schema):
+    """That a section of the brief was written, and when; the page comes from
+    ``GET /tickets/{id}/brief-sections/{section}``."""
+
+    created_at: datetime
+
+
+class TicketBriefSections(Schema):
+    """Which sections of the brief have been written on their own; null for one that
+    has not."""
+
+    brief_background: TicketBriefSectionRef | None
+    brief_bug_report: TicketBriefSectionRef | None
+    brief_api_calls: TicketBriefSectionRef | None
+    brief_next_steps: TicketBriefSectionRef | None
+
+
+class TicketPromptIn(Schema):
+    """What to ask a session in the ticket's own checkout, verbatim.
+
+    Not validated here: a blank prompt is refused by the endpoint with 400 and a
+    sentence, like every other on-demand run that could not start.
+    """
+
+    prompt: str
+
+
+class PromptSession(Actor):
+    """A session a custom prompt started, with what it said last: the run's answer."""
+
+    last_message: str | None
+
+
+class PromptRun(AutomationRun):
+    """A custom prompt a person ran on a ticket: what they typed, and how it went.
+
+    ``AutomationRun`` with the prompt, and each session's ``last_message``: a custom
+    prompt asks for nothing structured back, so the session's last words are the
+    answer.
+    """
+
+    prompt: str
+    sessions: list[PromptSession]
+
+    @staticmethod
+    def resolve_sessions(obj):
+        # Ordered oldest first by the prefetch ``on_demand.prompt_runs`` sets up.
+        return obj.sessions.all()
+
+
 class RequirementIn(Schema):
     kind: RequirementKind
     text: str
@@ -667,6 +728,14 @@ class TicketDetail(TicketListItem):
     # How the last run of each check went (``POST /tickets/{id}/checks/{check}/run``):
     # the same shape as ``automation_runs``, and attached by the router the same way.
     check_runs: TicketCheckRuns
+    # How the last run of each brief section went (``POST
+    # /tickets/{id}/brief-sections/{section}/run``), and which sections have a page.
+    # Attached by the router, as ``automation_runs`` is.
+    brief_section_runs: TicketBriefSectionRuns
+    brief_sections: TicketBriefSections
+    # The newest custom prompts run on this ticket (``POST /tickets/{id}/prompts``),
+    # newest first; attached by the router.
+    prompt_runs: list[PromptRun]
 
     @staticmethod
     def resolve_requirements(obj):
@@ -682,6 +751,11 @@ class TicketDetail(TicketListItem):
     def resolve_pull_requests(obj):
         # Ordered by PullRequest.Meta.ordering; uses the prefetch cache when present.
         return obj.pull_requests.all()
+
+    @staticmethod
+    def resolve_brief_sections(obj):
+        # Keyed by section by the router; ``obj.brief_sections`` is the reverse relation.
+        return obj.brief_sections_by_name
 
     @staticmethod
     def resolve_brief(obj):
@@ -724,7 +798,7 @@ class CronRun(Schema):
     # fields below; they are null otherwise.
     kind: CronRunKind
     ticket_id: int | None
-    automation: Automation | TicketCheck | None
+    automation: Automation | TicketCheck | BriefSection | TicketPrompt | None
     summary: str
     error: str
     pid: int | None
@@ -991,3 +1065,136 @@ class TicketImportResult(Schema):
     outcome: TicketImportOutcome
     ticket_id: int | None = None
     message: str | None = None
+
+
+class CommentFixIn(Schema):
+    """The review comments to fix, by ``TriageComment.id``, and the model to fix them with.
+
+    Not validated here beyond the types: an empty list, an unknown model or a comment
+    that cannot be fixed now is refused by the endpoint with 400 and a sentence, like
+    every other on-demand run that could not start.
+    """
+
+    comment_ids: list[int]
+    model: str
+
+
+class CommentTriageJudgement(Schema):
+    """What a ``/github-pr-comment-triage`` session concluded about one comment.
+
+    Read off the skill's item for the comment, with every field filled: a string the
+    skill left out is empty, and ``confidence`` (0-100) is null when it gave none.
+    ``session_id``/``session_name`` name the triage session that judged it, so the
+    page can offer to resume it; null once that session row is gone.
+    """
+
+    verdict: str
+    verdict_reason: str
+    needs_code_change: bool
+    plan: list[str]
+    confidence: int | None
+    confidence_reason: str
+    background: str
+    suggested_comment: str
+    evidence: list[str]
+    session_id: str | None
+    session_name: str | None
+    triaged_at: datetime | None
+
+
+class CommentFixSession(Schema):
+    """The session a fix run started: enough to print ``claude --resume`` in its directory."""
+
+    session_id: str
+    name: str
+    directory: str
+
+
+class CommentFixOut(Schema):
+    """The newest attempt to fix one comment, and how it went.
+
+    ``running`` while its session works. ``fixed`` has ``commit_sha`` and normally
+    ``reply_url``, the reply naming that commit on GitHub. ``skipped`` means the
+    session judged no change was warranted, and ``note`` says why. ``failed`` says why
+    in ``note`` and ``problems``; a fix whose run ended without settling it reads
+    ``failed`` too. ``model`` is the one a person chose for the run.
+    """
+
+    id: int
+    run_id: int
+    status: Literal["running", "fixed", "skipped", "failed"]
+    model: str | None
+    commit_sha: str
+    reply_url: str
+    note: str
+    session: CommentFixSession | None
+    problems: list[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class TriageCommentReply(Schema):
+    """A later comment in a review thread; ``is_mine`` when ``GITHUB_USER`` wrote it."""
+
+    id: int
+    author: str
+    body: str
+    url: str
+    is_mine: bool
+
+
+class TriageComment(Schema):
+    """One conversation on a pull request that somebody other than the user started.
+
+    ``id`` is this app's row id — what ``CommentFixIn.comment_ids`` takes — and
+    ``github_id`` GitHub's. ``kind`` is ``review_comment`` (inline, on ``path``:``line``,
+    with ``diff_hunk`` the code it is about), ``issue_comment`` or ``review``. Only an
+    inline thread has ``replies``. ``answered`` when the thread ends with the user, or a
+    fix has replied on GitHub.
+    """
+
+    id: int
+    github_id: int
+    kind: str
+    author: str
+    is_bot: bool
+    body: str
+    path: str
+    line: int | None
+    url: str
+    diff_hunk: str
+    answered: bool
+    replies: list[TriageCommentReply]
+    triage: CommentTriageJudgement | None
+    fix: CommentFixOut | None
+
+
+class TriagePullRequest(Schema):
+    """One of the ticket's pull requests, with its conversations oldest first."""
+
+    id: int
+    repo: str
+    number: int
+    url: str
+    title: str
+    branch: str
+    state: str
+    comments: list[TriageComment]
+
+
+class TicketCommentTriage(Schema):
+    """Every review comment on a ticket's pull requests, with its triage and its fix.
+
+    ``models`` are the models a fix may run on, ``default_model`` the one to offer
+    first. A fix runs in ``working_directory`` and only while it is on the PR's branch;
+    it is null when the ticket has none, which means nothing can be fixed from here.
+    ``fix_running`` while a fix run is in flight on the ticket, when a second is
+    refused. Pull requests come open first.
+    """
+
+    github_user: str
+    models: list[str]
+    default_model: str
+    working_directory: str | None
+    fix_running: bool
+    pull_requests: list[TriagePullRequest]

@@ -12,6 +12,10 @@ import { TicketDetailPage } from "@/pages/TicketDetailPage"
 import {
   BUILT_IN_STATUSES,
   HUMAN_ACTOR,
+  commentTriageHandler,
+  makeCommentTriage,
+  makeTriageComment,
+  makeTriagePullRequest,
   makeAutomationRun,
   makeAutomations,
   makeTask,
@@ -29,6 +33,7 @@ import {
 } from "@/test/handlers"
 import { server } from "@/test/msw"
 import { renderWithProviders } from "@/test/render"
+import { LocationProbe, currentLocation } from "@/test/location"
 
 type PullRequestItem = components["schemas"]["PullRequestItem"]
 
@@ -497,6 +502,92 @@ describe("TicketDetailPage", () => {
     renderDetail(8)
     await screen.findByRole("heading", { level: 1, name: "Write docs" })
     expect(screen.queryByRole("link", { name: /linear/i })).toBeNull()
+  })
+
+  // Header PR convention: beside "Open in Linear" the header has one external link per PR on
+  // the ticket, named "PR #<number>", href = the PR url, new tab. Open PRs come first; a PR
+  // that is not open adds its state to the link name ("PR #42 (merged)"). The PR section
+  // further down also links each PR as "#<number>", so these tests look for the "PR #" prefix.
+  function headerPullRequestLinks() {
+    return screen.queryAllByRole("link", { name: /^PR #\d+/ })
+  }
+
+  it("header links the ticket's open pull request on GitHub", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          pull_requests: [
+            {
+              id: 101,
+              number: 13406,
+              url: "https://github.com/mosaic-avantos/avantos/pull/13406",
+              state: "open",
+            },
+          ],
+        }),
+      ),
+      ...statefulPullRequests([makePullRequest({ id: 101, number: 13406 })]).handlers,
+    )
+    renderDetail(7)
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+
+    const links = headerPullRequestLinks()
+    expect(links).toHaveLength(1)
+    const link = links[0]!
+    expect(link).toHaveAccessibleName("PR #13406")
+    expect(link).toHaveAttribute("href", "https://github.com/mosaic-avantos/avantos/pull/13406")
+    expect(link).toHaveAttribute("target", "_blank")
+    expect(link.getAttribute("rel")).toMatch(/\bnoopener\b/)
+  })
+
+  it("header lists open pull requests before merged ones and marks the merged ones", async () => {
+    server.use(
+      ticketDetailHandler(
+        makeTicketDetail({
+          id: 7,
+          title: "Fix login",
+          pull_requests: [
+            {
+              id: 101,
+              number: 42,
+              url: "https://github.com/mosaic-avantos/avantos/pull/42",
+              state: "merged",
+            },
+            {
+              id: 102,
+              number: 43,
+              url: "https://github.com/mosaic-avantos/avantos/pull/43",
+              state: "open",
+            },
+          ],
+        }),
+      ),
+      ...statefulPullRequests([
+        makePullRequest({ id: 101, number: 42, state: "merged" }),
+        makePullRequest({ id: 102, number: 43 }),
+      ]).handlers,
+    )
+    renderDetail(7)
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+
+    const links = headerPullRequestLinks()
+    expect(links.map((link) => link.textContent)).toEqual(["PR #43", "PR #42 (merged)"])
+    expect(links[0]).toHaveAccessibleName("PR #43")
+    expect(links[0]).toHaveAttribute("href", "https://github.com/mosaic-avantos/avantos/pull/43")
+    expect(links[1]).toHaveAccessibleName("PR #42 (merged)")
+    expect(links[1]).toHaveAttribute("href", "https://github.com/mosaic-avantos/avantos/pull/42")
+  })
+
+  it("header shows no pull request link when the ticket has none", async () => {
+    server.use(
+      ticketDetailHandler(makeTicketDetail({ id: 8, title: "Write docs", pull_requests: [] })),
+    )
+    renderDetail(8)
+    await screen.findByRole("heading", { level: 1, name: "Write docs" })
+
+    expect(headerPullRequestLinks()).toHaveLength(0)
   })
 
   // Identifier convention: a ticket imported from Linear carries `linear_identifier`
@@ -1825,3 +1916,192 @@ describe("TicketDetailPage run automation now", () => {
   })
 })
 
+
+// Brief sections convention: under the brief's Run now, a list named "Sections" with one row
+// (a listitem) per tab of the brief — "Background", "Bug report", "API calls", "Next steps" — each
+// with a "Run" button named "Run <section> brief now". Pressing it POSTs
+// /api/tickets/{id}/brief-sections/{section}/run, and the row reads "Running…" until the run
+// ends, then "Last run {when} · {summary}". Once `brief_sections[section]` is set the row has a
+// "View" link (named "View <section>") to /api/tickets/{id}/brief-sections/{section}, new tab.
+describe("TicketDetailPage brief sections", () => {
+  beforeEach(() => {
+    server.use(statusesHandler())
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function sectionsList() {
+    const region = await screen.findByRole("region", { name: "Automations" })
+    return within(region).getByRole("list", { name: "Sections" })
+  }
+
+  it("offers a Run button per section and no View link until one is written", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7, linear_identifier: "CON-7" })))
+    renderDetail(7)
+
+    const list = await sectionsList()
+    const rows = within(list).getAllByRole("listitem")
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Background"),
+      expect.stringContaining("Bug report"),
+      expect.stringContaining("API calls"),
+      expect.stringContaining("Next steps"),
+    ])
+    for (const label of ["Background", "Bug report", "API calls", "Next steps"]) {
+      const button = within(list).getByRole("button", { name: `Run ${label} brief now` })
+      expect(button).toBeEnabled()
+      expect(button).toHaveTextContent("Run")
+    }
+    expect(within(list).queryByRole("link")).toBeNull()
+  })
+
+  it("runs one section, reads Running, then links the page it wrote", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, linear_identifier: "CON-7" }))
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const list = await sectionsList()
+    const button = within(list).getByRole("button", { name: "Run Bug report brief now" })
+    await user.click(button)
+
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(button).toHaveTextContent("Running…")
+    expect(ticket.briefSectionRequests).toEqual(["brief_bug_report"])
+    // Only the section that was pressed is running; the full brief is not.
+    expect(within(list).getByRole("button", { name: "Run Background brief now" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Run Ticket brief now" })).toBeEnabled()
+
+    ticket.finishBriefSection(
+      "brief_bug_report",
+      { summary: "1 brief" },
+      {
+        brief_sections: {
+          ...ticket.current().brief_sections,
+          brief_bug_report: { created_at: "2026-09-13T12:10:00Z" },
+        },
+      },
+    )
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+
+    const row = button.closest("li")!
+    await waitFor(() => expect(row).toHaveTextContent(/last run .* · 1 brief/i))
+    expect(button).toBeEnabled()
+    const view = within(row).getByRole("link", { name: "View Bug report" })
+    expect(view).toHaveAttribute("href", "/api/tickets/7/brief-sections/brief_bug_report")
+    expect(view).toHaveAttribute("target", "_blank")
+    expect(view).toHaveTextContent("View")
+    expect(within(list).getAllByRole("link")).toHaveLength(1)
+    // The full brief's own link is a different page.
+    expect(screen.queryByRole("link", { name: /open brief/i })).toBeNull()
+  })
+
+  it("shows the backend's reason in the row when a section is refused", async () => {
+    const user = userEvent.setup()
+    const ticket = statefulTicketDetail(makeTicketDetail({ id: 7, linear_identifier: null }))
+    server.use(...ticket.handlers)
+    renderDetail(7)
+
+    const list = await sectionsList()
+    const button = within(list).getByRole("button", { name: "Run API calls brief now" })
+    await user.click(button)
+
+    const row = button.closest("li")!
+    expect(await within(row).findByRole("alert")).toHaveTextContent(
+      "This ticket has no Linear issue to write a brief section about.",
+    )
+    expect(ticket.briefSectionRequests).toEqual(["brief_api_calls"])
+    expect(button).toBeEnabled()
+  })
+})
+
+describe("TicketDetailPage custom prompt", () => {
+  beforeEach(() => {
+    server.use(statusesHandler())
+  })
+
+  it("shows the custom prompt section after the automations", async () => {
+    server.use(ticketDetailHandler(makeTicketDetail({ id: 7 })))
+    renderDetail(7)
+
+    const automations = await screen.findByRole("region", { name: "Automations" })
+    const prompt = screen.getByRole("region", { name: "Custom prompt" })
+    expect(
+      automations.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(within(prompt).getByRole("button", { name: "Start session" })).toBeDisabled()
+  })
+})
+
+// Tabs convention: below the header, a tab list named "Ticket sections" with "Overview" (every
+// section above) and "Comment triage". The open tab is in the URL as `?tab=comments`; Overview,
+// the default, leaves the param off.
+describe("TicketDetailPage tabs", () => {
+  beforeEach(() => {
+    server.use(statusesHandler())
+  })
+
+  function renderDetailAt(route: string) {
+    return renderWithProviders(
+      <>
+        <Routes>
+          <Route path="/tickets/:id" element={<TicketDetailPage />} />
+        </Routes>
+        <LocationProbe />
+      </>,
+      { route },
+    )
+  }
+
+  it("opens on Overview, and switches to the comment triage, keeping the choice in the URL", async () => {
+    const user = userEvent.setup()
+    const requests = recordRequests()
+    server.use(
+      ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })),
+      commentTriageHandler(
+        7,
+        makeCommentTriage({
+          pull_requests: [
+            makeTriagePullRequest({
+              id: 1,
+              number: 12,
+              comments: [makeTriageComment({ author: "alice", body: "Make this strict." })],
+            }),
+          ],
+        }),
+      ),
+    )
+    renderDetailAt("/tickets/7")
+
+    await screen.findByRole("heading", { level: 1, name: "Fix login" })
+    expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true")
+    expect(screen.getByRole("region", { name: "Timeline" })).toBeInTheDocument()
+    // The comments are read only once their tab is opened.
+    expect(requests).not.toContain("/api/tickets/7/comment-triage")
+
+    await user.click(screen.getByRole("tab", { name: "Comment triage" }))
+
+    expect(await screen.findByText("Make this strict.")).toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
+    expect(currentLocation().params.get("tab")).toBe("comments")
+
+    await user.click(screen.getByRole("tab", { name: "Overview" }))
+    expect(screen.getByRole("region", { name: "Timeline" })).toBeInTheDocument()
+    expect(currentLocation().search).toBe("")
+  })
+
+  it("opens the comment triage directly from ?tab=comments", async () => {
+    server.use(
+      ticketDetailHandler(makeTicketDetail({ id: 7, title: "Fix login" })),
+      commentTriageHandler(7),
+    )
+    renderDetailAt("/tickets/7?tab=comments")
+
+    expect(await screen.findByText("No pull requests are linked to this ticket.")).toBeInTheDocument()
+    expect(screen.getByRole("tab", { name: "Comment triage" })).toHaveAttribute("aria-selected", "true")
+    expect(screen.queryByRole("region", { name: "Timeline" })).toBeNull()
+  })
+})

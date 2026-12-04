@@ -19,15 +19,39 @@ ticket's requirements and asking its questions. They are started, joined and rea
 here exactly as an automation is; ``Job`` is either. A check can also be asked about
 one requirement or question alone (``target_id``): that run is its own job, single
 flight per item, and is read back on the item rather than beside the list's button.
+
+One tab of a brief (``models.BriefSection``) is a job of the same kind: single flight
+per ticket and section, started and read back here like the brief itself.
+
+A custom prompt (``models.TicketPrompt``) is the exception to single flight. Two
+prompts are two requests, and joining the first would drop the second person's words,
+so each press records a run of its own (``start_prompt``) and the ticket lists the
+newest few (``prompt_runs``).
 """
 
+from pathlib import Path
+
 from django.db import IntegrityError, transaction
+from django.db.models import Prefetch
 
 from tracker import models
 from tracker.services import crons
 
-Job = models.Automation | models.TicketCheck
-"""What an on-demand run can be asked to do: an automation, or a ticket check."""
+Job = models.Automation | models.TicketCheck | models.BriefSection
+"""What a single-flight on-demand run can be asked to do: an automation, a ticket
+check, or one section of a brief."""
+
+PROMPT_RUNS_SHOWN = 10
+"""How many custom prompt runs the ticket page lists, newest first.
+
+Enough to find the one a person started this morning; the rest are on the sessions
+and alerts pages, and a ticket's every prompt in one response would grow without end.
+"""
+
+NO_WORKING_DIRECTORY = (
+    "Set this ticket's working directory first: a custom prompt runs with write "
+    "access in it."
+)
 
 
 def target_refusal(
@@ -62,6 +86,10 @@ def refusal(ticket: models.Ticket, automation: Job) -> str | None:
     if automation == models.Automation.TICKET_BRIEF:
         if not ticket.linear_identifier:
             return "This ticket has no Linear issue to write a brief about."
+        return None
+    if automation in models.BriefSection.values:
+        if not ticket.linear_identifier:
+            return "This ticket has no Linear issue to write a brief section about."
         return None
     has_open_pull_request = ticket.pull_requests.filter(
         state=models.PullRequestState.OPEN
@@ -134,6 +162,42 @@ def start(
     )
 
 
+def prompt_refusal(ticket: models.Ticket, prompt: str) -> str | None:
+    """Why this prompt cannot be run on this ticket, or ``None`` when it can.
+
+    A custom prompt runs with write access, so it runs only in the checkout chosen for
+    this ticket. The shared checkout that other sessions fall back to
+    (``sessions.directory_for``) is never offered in its place: a person who typed
+    "commit and push" did not mean a directory every other ticket reads.
+    """
+    if not prompt.strip():
+        return "Type a prompt for the session first."
+    directory = ticket.working_directory
+    if not directory or not Path(directory).is_dir():
+        return NO_WORKING_DIRECTORY
+    return None
+
+
+def start_prompt(ticket: models.Ticket, prompt: str) -> models.CronRun:
+    """Start a custom prompt on this ticket in a detached worker, always as a new run.
+
+    There is nothing to join: a second prompt is a second request, which the
+    constraint lets through (``one_running_on_demand_run_per_ticket_automation``
+    leaves ``custom_prompt`` out). Dead workers are still reaped first, so a prompt
+    whose worker died reads ``failed`` rather than ``running`` for ever.
+    """
+    crons.reap_stale()
+    run = crons.start_run(
+        models.CronRunTrigger.API,
+        kind=models.CronRunKind.ON_DEMAND,
+        ticket=ticket,
+        automation=models.TicketPrompt.CUSTOM_PROMPT,
+        prompt=prompt,
+    )
+    crons.spawn_worker(run)
+    return run
+
+
 def problems(run: models.CronRun) -> list[str]:
     """What went wrong during a run, in the words of the alerts it left, oldest first.
 
@@ -161,6 +225,41 @@ def latest_runs(ticket: models.Ticket) -> dict[str, models.CronRun | None]:
 def latest_check_runs(ticket: models.Ticket) -> dict[str, models.CronRun | None]:
     """``latest_runs``, for the two ``TicketCheck`` jobs instead of the automations."""
     return _latest_runs(ticket, models.TicketCheck)
+
+
+def latest_section_runs(ticket: models.Ticket) -> dict[str, models.CronRun | None]:
+    """``latest_runs``, for each ``BriefSection`` instead of the automations."""
+    return _latest_runs(ticket, models.BriefSection)
+
+
+def prompt_runs(ticket: models.Ticket) -> list[models.CronRun]:
+    """The newest custom prompt runs on this ticket, newest first, ready to serialise.
+
+    Each run comes with its sessions (oldest first, for their last messages) and its
+    alerts in two queries for the lot, rather than two per run; ``problems`` is read
+    off the prefetched alerts with the same filter and order ``problems`` uses.
+    """
+    runs = list(
+        models.CronRun.objects.filter(
+            kind=models.CronRunKind.ON_DEMAND,
+            ticket=ticket,
+            automation=models.TicketPrompt.CUSTOM_PROMPT,
+        ).prefetch_related(
+            Prefetch(
+                "sessions",
+                queryset=models.Session.objects.order_by("created_at", "session_id"),
+            ),
+            Prefetch(
+                "alerts",
+                queryset=models.Alert.objects.filter(
+                    kind=models.AlertKind.CRON_ERROR
+                ).order_by("created_at", "id"),
+            ),
+        )[:PROMPT_RUNS_SHOWN]
+    )
+    for run in runs:
+        run.problems = [alert.message for alert in run.alerts.all()]
+    return runs
 
 
 def latest_target_runs(

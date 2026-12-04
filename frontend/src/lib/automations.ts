@@ -1,4 +1,4 @@
-import type { TicketAutomations } from "@/api/hooks/tickets"
+import type { BriefSection, TicketAutomations } from "@/api/hooks/tickets"
 import type { components } from "@/api/schema.d.ts"
 
 /** Every job a ticket can have run by hand: what its Run now buttons and `automation_runs` name. */
@@ -48,3 +48,17 @@ export function automationsOn(automations: TicketAutomations): string[] {
     (key) => AUTOMATIONS[key].label,
   )
 }
+
+/**
+ * What each section of the brief is called in the UI, in display order: the tabs of
+ * `/ticket-brief`. A `Record` so a section the API grows is a compile error here until it has a
+ * label.
+ */
+export const BRIEF_SECTIONS: Record<BriefSection, string> = {
+  brief_background: "Background",
+  brief_bug_report: "Bug report",
+  brief_api_calls: "API calls",
+  brief_next_steps: "Next steps",
+}
+
+export const BRIEF_SECTION_KEYS = Object.keys(BRIEF_SECTIONS) as BriefSection[]

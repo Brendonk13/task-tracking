@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from tracker import models
 from tracker.integrations import linear
-from tracker.services import automations, linear_identifiers, tags
+from tracker.services import actors, automations, linear_identifiers, pull_requests, tags
 
 IMPORTED = "imported"
 ADOPTED = "adopted"
@@ -144,6 +144,31 @@ class Importer:
         self._known[issue.id] = (ticket_id, issue.state_name, issue.state_type)
 
 
+def import_pull_requests(
+    gh_client, issue: linear.LinearIssue, ticket_id: int, actor: dict, *, cron_run=None
+) -> list[models.PullRequest]:
+    """Bring in the PRs Linear lists on ``issue`` and link them to its ticket.
+
+    Both imports do this for every issue they read, whether its ticket was just born,
+    adopted or already here: a PR is usually opened well after the ticket, so the
+    re-import of a ticket already tracked is exactly when its PR turns up. Kept beside
+    ``Importer`` rather than inside it because the ticket rules do not depend on
+    GitHub, and an issue with no PR on it costs no query and no ``gh`` call.
+
+    ``actor`` (an ``Actor`` view) is who the ticket's timeline says linked each PR.
+    """
+    if not issue.pull_request_urls:
+        return []
+    return pull_requests.import_from_linear(
+        gh_client,
+        models.Ticket.objects.get(id=ticket_id),
+        issue.pull_request_urls,
+        actor["session_id"],
+        actor["name"],
+        cron_run=cron_run,
+    )
+
+
 def import_urls(
     client: linear.LinearClient,
     urls: list[str],
@@ -151,6 +176,7 @@ def import_urls(
     switches: dict[models.Automation, bool] | None = None,
     actor: dict | None = None,
     working_directory: str = "",
+    gh_client=None,
 ) -> list[dict]:
     """Import the issues a person pasted as Linear URLs, one result per distinct URL.
 
@@ -167,6 +193,11 @@ def import_urls(
 
     ``working_directory`` is the checkout those new tickets run their sessions in,
     already checked by the caller; blank leaves them on the configured default.
+
+    With ``gh_client``, the PRs Linear lists on each issue are brought in and linked
+    to its ticket, whatever the outcome, in ``actor``'s name — or the person at the
+    keyboard's when the call named nobody. A PR ``gh`` cannot describe is an alert, not
+    a failed URL: the ticket is still imported.
     """
     importer = Importer()
     results = []
@@ -186,6 +217,10 @@ def import_urls(
         outcome, ticket_id = importer.import_issue(
             issue, working_directory=working_directory
         )
+        if gh_client is not None:
+            import_pull_requests(
+                gh_client, issue, ticket_id, actor or actors.RESERVED_ACTORS[actors.HUMAN]
+            )
         if outcome == IMPORTED and switches:
             # Through ``configure`` rather than straight onto the row, so a schedule
             # that is on from birth says who turned it on on the ticket's own timeline.

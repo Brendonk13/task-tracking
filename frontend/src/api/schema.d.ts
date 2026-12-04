@@ -229,6 +229,155 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tickets/{ticket_id}/brief-sections/{section}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Brief Section
+         * @description Write one tab of this ticket's brief now, in a session of its own.
+         *
+         *     ``section`` is ``brief_background``, ``brief_bug_report``, ``brief_api_calls`` or
+         *     ``brief_next_steps``. The session is the full brief's (same tools, same checkout),
+         *     told to write only that tab, into files named for it, so the full brief and the
+         *     other sections are left as they are. The page is then served by
+         *     ``GET /tickets/{id}/brief-sections/{section}``.
+         *
+         *     It runs as ``run_automation`` does: 202 when this call started it, 200 when one was
+         *     already going for this ticket and section and the call joined it, and the answer
+         *     is the ticket, whose ``brief_section_runs`` shows the run. 400, with the reason as
+         *     ``detail``, for a ticket with no Linear issue.
+         */
+        post: operations["tracker_api_tickets_run_brief_section"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/prompts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Prompt
+         * @description Start a Claude Code session on this ticket with the prompt a person typed.
+         *
+         *     The prompt is handed over verbatim, in the ticket's working directory, and the
+         *     session may act on it: edit and commit there, push, use ``gh`` and Linear. Slack,
+         *     Notion, Datadog and LaunchDarkly are read-only to it (``services.custom_prompts``).
+         *
+         *     Every call starts a new run — two prompts are two requests, so nothing is joined —
+         *     and answers 202 with the ticket, whose ``prompt_runs`` lists it first. 400, with
+         *     the reason as ``detail``, for a blank prompt or a ticket whose working directory is
+         *     not set or not a directory: a custom prompt never runs in the shared checkout.
+         *
+         *     Like the other buttons, this is a request to the tracker: no actor is named and no
+         *     timeline entry is written.
+         */
+        post: operations["tracker_api_tickets_start_prompt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/comment-triage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Comment Triage
+         * @description Every review comment on this ticket's pull requests, with its triage and its fix.
+         *
+         *     One card per conversation: an inline thread is its first comment with the rest as
+         *     ``replies``, and a comment on the PR or a review note is a card of its own.
+         *     Conversations the user (``GITHUB_USER``) started are left out. Each card carries
+         *     the code it is about (``diff_hunk``), what the triage session concluded about it,
+         *     and the newest attempt to fix it. Read from what is stored: nothing here asks
+         *     GitHub or starts a session.
+         */
+        get: operations["tracker_api_tickets_get_comment_triage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/comment-triage/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Comment Triage
+         * @description Re-read this ticket's open pull requests from GitHub, then answer with the tab.
+         *
+         *     New comments, and the code of comments stored before it was kept, show up without
+         *     waiting for the next triage. Nothing is judged and no session starts. 502, with
+         *     what ``gh`` said as ``detail``, when a PR could not be read; whatever the other PRs
+         *     gave is kept either way.
+         */
+        post: operations["tracker_api_tickets_refresh_comment_triage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tickets/{ticket_id}/comment-fixes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Comment Fixes
+         * @description Start a session that fixes these review comments, then pushes and replies.
+         *
+         *     The comments (``TriageComment.id``) must be on one open pull request of this ticket
+         *     and not the user's own. The session runs on ``model`` in the ticket's working
+         *     directory, which must be on that PR's branch; it makes one commit per comment,
+         *     pushes, and replies on each fixed comment with the commit's SHA. A comment it
+         *     judges needs no change is skipped, with no commit and no reply.
+         *
+         *     202 with the tab, whose cards show the new fixes ``running``. 400, with the reason
+         *     as ``detail``, when the fix cannot start (see ``comment_fixes.fix_refusal``). 409
+         *     when a fix session is already running on this ticket: two sessions cannot commit
+         *     in one checkout at once.
+         *
+         *     Like the other buttons, this is a request to the tracker: no actor is named and no
+         *     timeline entry is written.
+         */
+        post: operations["tracker_api_tickets_start_comment_fixes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tickets/{ticket_id}/requirements": {
         parameters: {
             query?: never;
@@ -1001,6 +1150,50 @@ export interface components {
          */
         Priority: "urgent" | "high" | "medium" | "low" | "none";
         /**
+         * PromptRun
+         * @description A custom prompt a person ran on a ticket: what they typed, and how it went.
+         *
+         *     ``AutomationRun`` with the prompt, and each session's ``last_message``: a custom
+         *     prompt asks for nothing structured back, so the session's last words are the
+         *     answer.
+         */
+        PromptRun: {
+            /** Id */
+            id: number;
+            status: components["schemas"]["CronRunStatus"];
+            /** Summary */
+            summary: string;
+            /** Error */
+            error: string;
+            /** Problems */
+            problems: string[];
+            /** Sessions */
+            sessions: components["schemas"]["PromptSession"][];
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Finished At */
+            finished_at: string | null;
+            /** Prompt */
+            prompt: string;
+        };
+        /**
+         * PromptSession
+         * @description A session a custom prompt started, with what it said last: the run's answer.
+         */
+        PromptSession: {
+            /** Session Id */
+            session_id: string;
+            /** Name */
+            name: string;
+            /** Directory */
+            directory: string | null;
+            /** Last Message */
+            last_message: string | null;
+        };
+        /**
          * Question
          * @description A question and every answer a session has given it, newest first.
          */
@@ -1180,6 +1373,39 @@ export interface components {
             html_path: string;
         };
         /**
+         * TicketBriefSectionRef
+         * @description That a section of the brief was written, and when; the page comes from
+         *     ``GET /tickets/{id}/brief-sections/{section}``.
+         */
+        TicketBriefSectionRef: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+        };
+        /**
+         * TicketBriefSectionRuns
+         * @description The newest on-demand run of each ``BriefSection`` on a ticket; null if never run.
+         */
+        TicketBriefSectionRuns: {
+            brief_background: components["schemas"]["AutomationRun"] | null;
+            brief_bug_report: components["schemas"]["AutomationRun"] | null;
+            brief_api_calls: components["schemas"]["AutomationRun"] | null;
+            brief_next_steps: components["schemas"]["AutomationRun"] | null;
+        };
+        /**
+         * TicketBriefSections
+         * @description Which sections of the brief have been written on their own; null for one that
+         *     has not.
+         */
+        TicketBriefSections: {
+            brief_background: components["schemas"]["TicketBriefSectionRef"] | null;
+            brief_bug_report: components["schemas"]["TicketBriefSectionRef"] | null;
+            brief_api_calls: components["schemas"]["TicketBriefSectionRef"] | null;
+            brief_next_steps: components["schemas"]["TicketBriefSectionRef"] | null;
+        };
+        /**
          * TicketCheckRuns
          * @description The newest on-demand run of each ``TicketCheck`` on a ticket; null if never run.
          */
@@ -1244,6 +1470,10 @@ export interface components {
             /** Questions */
             questions: components["schemas"]["Question"][];
             check_runs: components["schemas"]["TicketCheckRuns"];
+            brief_section_runs: components["schemas"]["TicketBriefSectionRuns"];
+            brief_sections: components["schemas"]["TicketBriefSections"];
+            /** Prompt Runs */
+            prompt_runs: components["schemas"]["PromptRun"][];
         };
         /**
          * TicketDiffExplanation
@@ -1533,6 +1763,234 @@ export interface components {
          * @enum {string}
          */
         Automation: "ticket_brief" | "pr_triage" | "explain_diff";
+        /**
+         * BriefSection
+         * @description One tab of a ticket brief, written by a session of its own.
+         *
+         *     A full brief is the most expensive thing this app asks for, and a person who only
+         *     wants the next steps, or only the API calls, should not wait for — nor pay for —
+         *     the other tabs. Each value is its own on-demand job: single flight per ticket and
+         *     section, read back beside its own button, and stored as its own pair of files
+         *     (``TicketBriefSection``) so writing one never replaces the full brief.
+         *
+         *     The label is what the skill is asked for by name ("only give me the Bug report").
+         * @enum {string}
+         */
+        BriefSection: "brief_background" | "brief_bug_report" | "brief_api_calls" | "brief_next_steps";
+        /**
+         * TicketPromptIn
+         * @description What to ask a session in the ticket's own checkout, verbatim.
+         *
+         *     Not validated here: a blank prompt is refused by the endpoint with 400 and a
+         *     sentence, like every other on-demand run that could not start.
+         */
+        TicketPromptIn: {
+            /** Prompt */
+            prompt: string;
+        };
+        /**
+         * CommentFixOut
+         * @description The newest attempt to fix one comment, and how it went.
+         *
+         *     ``running`` while its session works. ``fixed`` has ``commit_sha`` and normally
+         *     ``reply_url``, the reply naming that commit on GitHub. ``skipped`` means the
+         *     session judged no change was warranted, and ``note`` says why. ``failed`` says why
+         *     in ``note`` and ``problems``; a fix whose run ended without settling it reads
+         *     ``failed`` too. ``model`` is the one a person chose for the run.
+         */
+        CommentFixOut: {
+            /** Id */
+            id: number;
+            /** Run Id */
+            run_id: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "fixed" | "skipped" | "failed";
+            /** Model */
+            model: string | null;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Reply Url */
+            reply_url: string;
+            /** Note */
+            note: string;
+            session: components["schemas"]["CommentFixSession"] | null;
+            /** Problems */
+            problems: string[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * CommentFixSession
+         * @description The session a fix run started: enough to print ``claude --resume`` in its directory.
+         */
+        CommentFixSession: {
+            /** Session Id */
+            session_id: string;
+            /** Name */
+            name: string;
+            /** Directory */
+            directory: string;
+        };
+        /**
+         * CommentTriageJudgement
+         * @description What a ``/github-pr-comment-triage`` session concluded about one comment.
+         *
+         *     Read off the skill's item for the comment, with every field filled: a string the
+         *     skill left out is empty, and ``confidence`` (0-100) is null when it gave none.
+         *     ``session_id``/``session_name`` name the triage session that judged it, so the
+         *     page can offer to resume it; null once that session row is gone.
+         */
+        CommentTriageJudgement: {
+            /** Verdict */
+            verdict: string;
+            /** Verdict Reason */
+            verdict_reason: string;
+            /** Needs Code Change */
+            needs_code_change: boolean;
+            /** Plan */
+            plan: string[];
+            /** Confidence */
+            confidence: number | null;
+            /** Confidence Reason */
+            confidence_reason: string;
+            /** Background */
+            background: string;
+            /** Suggested Comment */
+            suggested_comment: string;
+            /** Evidence */
+            evidence: string[];
+            /** Session Id */
+            session_id: string | null;
+            /** Session Name */
+            session_name: string | null;
+            /** Triaged At */
+            triaged_at: string | null;
+        };
+        /**
+         * TicketCommentTriage
+         * @description Every review comment on a ticket's pull requests, with its triage and its fix.
+         *
+         *     ``models`` are the models a fix may run on, ``default_model`` the one to offer
+         *     first. A fix runs in ``working_directory`` and only while it is on the PR's branch;
+         *     it is null when the ticket has none, which means nothing can be fixed from here.
+         *     ``fix_running`` while a fix run is in flight on the ticket, when a second is
+         *     refused. Pull requests come open first.
+         */
+        TicketCommentTriage: {
+            /** Github User */
+            github_user: string;
+            /** Models */
+            models: string[];
+            /** Default Model */
+            default_model: string;
+            /** Working Directory */
+            working_directory: string | null;
+            /** Fix Running */
+            fix_running: boolean;
+            /** Pull Requests */
+            pull_requests: components["schemas"]["TriagePullRequest"][];
+        };
+        /**
+         * TriageComment
+         * @description One conversation on a pull request that somebody other than the user started.
+         *
+         *     ``id`` is this app's row id — what ``CommentFixIn.comment_ids`` takes — and
+         *     ``github_id`` GitHub's. ``kind`` is ``review_comment`` (inline, on ``path``:``line``,
+         *     with ``diff_hunk`` the code it is about), ``issue_comment`` or ``review``. Only an
+         *     inline thread has ``replies``. ``answered`` when the thread ends with the user, or a
+         *     fix has replied on GitHub.
+         */
+        TriageComment: {
+            /** Id */
+            id: number;
+            /** Github Id */
+            github_id: number;
+            /** Kind */
+            kind: string;
+            /** Author */
+            author: string;
+            /** Is Bot */
+            is_bot: boolean;
+            /** Body */
+            body: string;
+            /** Path */
+            path: string;
+            /** Line */
+            line: number | null;
+            /** Url */
+            url: string;
+            /** Diff Hunk */
+            diff_hunk: string;
+            /** Answered */
+            answered: boolean;
+            /** Replies */
+            replies: components["schemas"]["TriageCommentReply"][];
+            triage: components["schemas"]["CommentTriageJudgement"] | null;
+            fix: components["schemas"]["CommentFixOut"] | null;
+        };
+        /**
+         * TriageCommentReply
+         * @description A later comment in a review thread; ``is_mine`` when ``GITHUB_USER`` wrote it.
+         */
+        TriageCommentReply: {
+            /** Id */
+            id: number;
+            /** Author */
+            author: string;
+            /** Body */
+            body: string;
+            /** Url */
+            url: string;
+            /** Is Mine */
+            is_mine: boolean;
+        };
+        /**
+         * TriagePullRequest
+         * @description One of the ticket's pull requests, with its conversations oldest first.
+         */
+        TriagePullRequest: {
+            /** Id */
+            id: number;
+            /** Repo */
+            repo: string;
+            /** Number */
+            number: number;
+            /** Url */
+            url: string;
+            /** Title */
+            title: string;
+            /** Branch */
+            branch: string;
+            /** State */
+            state: string;
+            /** Comments */
+            comments: components["schemas"]["TriageComment"][];
+        };
+        /**
+         * CommentFixIn
+         * @description The review comments to fix, by ``TriageComment.id``, and the model to fix them with.
+         *
+         *     Not validated here beyond the types: an empty list, an unknown model or a comment
+         *     that cannot be fixed now is refused by the endpoint with 400 and a sentence, like
+         *     every other on-demand run that could not start.
+         */
+        CommentFixIn: {
+            /** Comment Ids */
+            comment_ids: number[];
+            /** Model */
+            model: string;
+        };
         /** RequirementIn */
         RequirementIn: {
             kind: components["schemas"]["RequirementKind"];
@@ -1666,7 +2124,7 @@ export interface components {
          * SessionPurpose
          * @enum {string}
          */
-        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation" | "requirements_check" | "ticket_questions" | "pr_rebase";
+        SessionPurpose: "manual" | "ticket_brief" | "pr_triage" | "diff_explanation" | "requirements_check" | "ticket_questions" | "pr_rebase" | "brief_section" | "custom_prompt" | "comment_fix";
         /**
          * SessionStatus
          * @enum {string}
@@ -1723,7 +2181,7 @@ export interface components {
             /** Ticket Id */
             ticket_id: number | null;
             /** Automation */
-            automation: components["schemas"]["Automation"] | components["schemas"]["TicketCheck"] | null;
+            automation: components["schemas"]["Automation"] | components["schemas"]["TicketCheck"] | components["schemas"]["BriefSection"] | components["schemas"]["TicketPrompt"] | null;
             /** Summary */
             summary: string;
             /** Error */
@@ -1769,6 +2227,29 @@ export interface components {
          * @enum {string}
          */
         CronRunTrigger: "api" | "command";
+        /**
+         * TicketPrompt
+         * @description A write-capable session a person starts in the ticket's own checkout.
+         *
+         *     Neither is an ``Automation``: no clock runs them, and both may edit, commit and
+         *     push, which is why both run only in ``Ticket.working_directory``.
+         *
+         *     ``custom_prompt`` is started with whatever a person typed, and is not single
+         *     flight: two prompts are two requests, so each press records a run of its own
+         *     (``on_demand.start_prompt``). The words themselves are kept on the run
+         *     (``CronRun.prompt``).
+         *
+         *     ``fix_comments`` fixes the review comments a person picked on one of the ticket's
+         *     pull requests (``services.comment_fixes``), one commit each, then pushes and
+         *     replies on GitHub. It *is* single flight per ticket: it commits in the ticket's
+         *     checkout on the PR's branch, and two sessions committing in one working tree at
+         *     once would interleave their staging and push each other's half-made work. The
+         *     ``one_running_on_demand_run_per_ticket_automation`` constraint holds it to that,
+         *     since it leaves out only ``custom_prompt``. Which comments a run is about is kept
+         *     on its ``CommentFix`` rows.
+         * @enum {string}
+         */
+        TicketPrompt: "custom_prompt" | "fix_comments";
         /**
          * CronsSummary
          * @description What the header needs to show an import in flight and what the last one did.
@@ -2368,6 +2849,145 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_run_brief_section: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+                /**
+                 * @description One tab of a ticket brief, written by a session of its own.
+                 *
+                 *     A full brief is the most expensive thing this app asks for, and a person who only
+                 *     wants the next steps, or only the API calls, should not wait for — nor pay for —
+                 *     the other tabs. Each value is its own on-demand job: single flight per ticket and
+                 *     section, read back beside its own button, and stored as its own pair of files
+                 *     (``TicketBriefSection``) so writing one never replaces the full brief.
+                 *
+                 *     The label is what the skill is asked for by name ("only give me the Bug report").
+                 */
+                section: "brief_background" | "brief_bug_report" | "brief_api_calls" | "brief_next_steps";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_start_prompt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TicketPromptIn"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketDetail"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_get_comment_triage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketCommentTriage"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_refresh_comment_triage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketCommentTriage"];
+                };
+            };
+        };
+    };
+    tracker_api_tickets_start_comment_fixes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommentFixIn"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketCommentTriage"];
                 };
             };
         };

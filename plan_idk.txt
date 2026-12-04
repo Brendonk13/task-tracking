@@ -1,0 +1,6 @@
+
+- implement the new flow with the check_new_pr_comments and check_new_tickets and check_new_prs
+- make it run with a new ticket or pr and see what it all looks like
+
+- iterate possibly
+- examine how the whole task thing works and then make it usable idk

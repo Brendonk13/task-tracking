@@ -66,6 +66,14 @@ The two servers do not name their writes alike (``update_*`` on one is ``save_*`
 the other), so each verb either of them uses is denied on both.
 """
 
+LINEAR_ALL_TOOLS = tuple(f"mcp__{server}__*" for server in LINEAR_MCP_SERVERS)
+"""Every Linear tool, reading and writing, under every server name: for an allow list.
+
+For a run a person started on purpose to act on Linear (``services.custom_prompts``),
+where naming the verbs one by one would only mean a tool Linear adds later is
+silently denied.
+"""
+
 MCP_WRITE_PATTERNS: dict[str, tuple[str, ...]] = {
     "plugin_slack_slack": (
         "slack_add_*",

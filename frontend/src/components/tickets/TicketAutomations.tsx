@@ -8,8 +8,10 @@ import {
   ticketDetailQueryKey,
   ticketsListQueryKey,
   ticketsSummaryQueryKey,
+  useRunBriefSection,
   useRunTicketAutomation,
   useSetTicketAutomations,
+  type BriefSection,
   type TicketDetail,
 } from "@/api/hooks/tickets"
 import { CronField, NextRuns } from "@/components/automations/ScheduleFields"
@@ -18,6 +20,8 @@ import { LastRun, RelativeTime, RunSessions } from "@/components/tickets/RunStat
 import { Button } from "@/components/ui/button"
 import {
   AUTOMATIONS,
+  BRIEF_SECTION_KEYS,
+  BRIEF_SECTIONS,
   SCHEDULED_AUTOMATION_KEYS,
   type Automation,
   type ScheduledAutomation,
@@ -165,7 +169,61 @@ function ScheduleRow({ ticket, automation }: { ticket: TicketDetail; automation:
   )
 }
 
-/** A brief has no schedule, so its row is only its name, what it does, and Run now. */
+/**
+ * One tab of the brief, written by a session of its own: Run, how the last run went, its
+ * session, and View once a page has been written. One mutation per row, so a refused press
+ * shows on the row that was pressed.
+ */
+function BriefSectionRow({ ticket, section }: { ticket: TicketDetail; section: BriefSection }) {
+  const runSection = useRunBriefSection(ticket.id)
+  const last = ticket.brief_section_runs[section]
+  const running = last?.status === "running"
+  const label = BRIEF_SECTIONS[section]
+
+  return (
+    <li className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="min-w-24">{label}</span>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          aria-label={`Run ${label} brief now`}
+          disabled={running || runSection.isPending}
+          onClick={() => runSection.mutate(section)}
+        >
+          <Play aria-hidden="true" />
+          {running ? "Running…" : "Run"}
+        </Button>
+        {ticket.brief_sections[section] !== null && (
+          <Button asChild variant="outline" size="xs">
+            <a
+              href={`/api/tickets/${ticket.id}/brief-sections/${section}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`View ${label}`}
+            >
+              View
+              <ExternalLink aria-hidden="true" />
+            </a>
+          </Button>
+        )}
+        {last !== null && <LastRun run={last} />}
+        {runSection.isError && (
+          <span role="alert" className="basis-full text-destructive">
+            {runSection.error.message}
+          </span>
+        )}
+      </div>
+      {last !== null && <RunSessions run={last} />}
+    </li>
+  )
+}
+
+/**
+ * A brief has no schedule, so its row is its name, what it does, and Run now — then one row
+ * per tab, for a person who only wants that one and should not wait for the rest.
+ */
 function BriefRow({ ticket }: { ticket: TicketDetail }) {
   return (
     // Indented by a checkbox's width and gap, so the three names line up.
@@ -173,6 +231,16 @@ function BriefRow({ ticket }: { ticket: TicketDetail }) {
       <span className="font-medium">{AUTOMATIONS.ticket_brief.label}</span>
       <span className="text-muted-foreground">{AUTOMATIONS.ticket_brief.description}</span>
       <RunControls ticket={ticket} automation="ticket_brief" />
+      <div className="mt-2 flex flex-col gap-1">
+        <span id="brief-sections-heading" className="text-xs font-medium text-muted-foreground">
+          Sections
+        </span>
+        <ul aria-labelledby="brief-sections-heading" className="flex flex-col gap-1.5 border-l pl-3">
+          {BRIEF_SECTION_KEYS.map((section) => (
+            <BriefSectionRow key={section} ticket={ticket} section={section} />
+          ))}
+        </ul>
+      </div>
     </div>
   )
 }

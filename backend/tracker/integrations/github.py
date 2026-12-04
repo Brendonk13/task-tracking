@@ -10,10 +10,42 @@ lets a test see the real argv while no ``gh`` is started.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from tracker.integrations import processes
+
+PR_URL = re.compile(
+    r"^https?://(?:www\.)?github\.com/"
+    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+)/pull/(?P<number>\d+)"
+    r"(?:[/?#].*)?$"
+)
+"""A pull request's page on GitHub, with whatever tab or anchor a person linked to.
+
+A link is as often to ``/files`` or to one ``#discussion_r...`` comment as to the PR
+itself, and it names the same PR either way, so anything after the number is allowed
+and ignored. An issue (``/issues/``) or a repo page is not a PR and does not match.
+"""
+
+
+def pr_in_url(url: str | None) -> tuple[str, int] | None:
+    """The ``owner/repo`` and number a GitHub PR URL points at, or ``None``.
+
+    ``(repo, number)`` is the identity a ``PullRequest`` row is kept under, so this is
+    the one reading of a PR link: Linear's attachments are filtered by it, and the PR
+    import asks ``gh`` about exactly what it returns.
+    """
+    match = PR_URL.match((url or "").strip())
+    if match is None:
+        return None
+    return f"{match['owner']}/{match['repo']}", int(match["number"])
+
+
+def pr_url(repo: str, number: int) -> str:
+    """The plain URL of PR ``number`` in ``repo``: what every spelling of a link to it
+    is normalised to, so the same PR linked twice is recognised as once."""
+    return f"https://github.com/{repo}/pull/{number}"
 
 PR_FIELDS = (
     "number",
@@ -214,6 +246,9 @@ class PRCommentPayload:
     path: str
     line: int | None
     url: str
+    # The diff lines an inline comment hangs off, as GitHub quotes them; blank on the
+    # two flat feeds, which are about the PR rather than a line of it.
+    diff_hunk: str = ""
 
     @classmethod
     def from_json(cls, kind: str, item: dict) -> "PRCommentPayload":
@@ -233,6 +268,7 @@ class PRCommentPayload:
             line=item.get("line"),
             # The page a human opens to read it, not the API URL.
             url=item.get("html_url") or "",
+            diff_hunk=item.get("diff_hunk") or "",
         )
 
 

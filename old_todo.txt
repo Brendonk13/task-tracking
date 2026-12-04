@@ -1,0 +1,93 @@
+
+I want to create a system around this app and also my new skills: /ticket-brief , /bug-report , /avantos-pr-review, /github-pr-comment-triage
+
+I want a crons endpoint which just kicks off some funcitons which might add some tasks to the ticket or call claude api or claude code
+
+NEW: explain-diff cron
+
+what about explaining the diff between diffs
+-- would be nice it generates links of git diffs on the website between commits and just goes back one at a time
+-- shows this as a paginated list that scrolls whatever way the ui thinks makes sense
+
+-- add this as a thing for pr's
+
+crons():
+    check_new_prs()
+    check_new_tickets()
+
+check_new_prs():
+    - idempotnetly adds pr's made by git user: Brendonk13 (this should be env var)
+        -- adds them in-app
+    - links them to the ticket in-app
+    - calls check_new_pr_comments()
+        - this skill causes claude code to print where it added the ticket-brief html file, not sure how our api can get that file path but we need it cuz we need to post a link to it on the ticket
+
+check_new_pr_comments():
+    - first check if there are any new comments (guess we'll need the concept of a pr in our codebase and store the comments made on it too)
+    - if there are no new comments, return
+    - starts a claude code session tells it to run /github-pr-comment-triage skill
+    -- make sure to save the session by linking it to the ticket so i can go back and ask it questions for example
+    - uses opus 5, effort high
+    - for each github comment that the /github-pr-comment-triage output needs code changes, add a task to this ticket with the information from the /github-pr-comment-triage output, mark these tasks all as blocked too cuz a human must review
+    - for each github comment that the /github-pr-comment-triage output says we just need to comment, make 1 task that just says to do all of these comments but make sure this is blocked cuz a human MUST ALWAYS REVIEW BEFORE A COMMENT IS POSTED
+    - then once we have done all that, mark the ticket as needing a human to look at it (blocked) and put it in the alerts tab
+
+
+check_new_tickets():
+    - checks linear tickets assigned to me: brendon.keirle (this is a env var)
+    - if there are any new ones, add them to the app
+    - then, once all the setup is done, open a claude code session with opus on effort high and run the /ticket-brief skill
+    - make sure to link the cc session to this ticket, and also make it so we have the output html file on the ticket
+    - make sure this NEVER POSTS ON LINEAR
+    - put in the alert tab that we have a new ticket
+
+
+    - for each github comment, determine if this is actually valid, if it is, then create a task to fix it, the task should also say that when the fix is committed, that we need to mark the task such that a human can take a look at it before it submits the comment
+        -- comments should never be made without human approval !!!
+    - for each github comment, we need to comment on the ticket task with background context, evidence that the fix will work, a confidence score in the plan, if we have all the information
+    -- the goal is that this funciton does 99% of the work and a human can just review the above and click a button to make it post the comment -- in practise the button calls an endpoint and then the endpoint launches a claude code session /effort medium which posts the comment
+    -- or i can click a button to get a shell fro that claude code session and ask it questions
+
+    /github-pr-comment-triage skill
+        - needs edits to work with this:
+            - needs to save the html site and the output to this ticket/app and link it properly
+
+
+
+/github-pr-comment-triage:
+    for this current pr for this branch
+    for each github comment that I (brendonk13) have not yet responded to, determine if this comment is actually valid first, if it is, then gather the following information:
+        - background context
+        - super high level plan to fix (5 lines max)
+        - confidence score in the high level plan (and 1 sentence rationale)
+        - if this comment does not require a code change, then create a suggested comment
+
+    - if there are more than 5 comments, then make a simple html site and put it in the directory:
+        /home/brendon/Documents/work/Jobs/avantos/docs/claude-generated-guides/github-responses/branch-name/{adjective}-{noun}-year-month-day--<git_sha>.html
+
+    - if the comment is wrong, give me a suggested comment
+
+    make sure the skill mentions to NOT change any code or post any comments anywhere !!
+    and that any compiling or tests or linting should use 3 cpu's max and never the full test suite
+
+    all text that the llm gives me should use the /simple-english skill to give me clear prose in ASD-STE100 style
+
+
+
+check_existing_prs():
+    - checks for merge conflicts against main and alerts me in-app
+        -- there should be a button called "solve conflicts" which opens a claude code session, tells it to merge in main and resolve the conflict with the /resolving-merge-conflicts skill
+    - checks if my pr has been approved and i can merge it -- emails me for this one (add the email later, for now just mark it in-app)
+
+
+and automate lots of stuff with tickets with different llms running in /loop's checking things
+like one loop checks for new pr's, registers them idempotnetly here, somehow we get the /ticket-brief to run automatically and
+one loop checks all my currently open pr's for new comments/review and then will run my skill: /github-pr-comment-triage
+one loop checks for merge conflicts for open pr's and creates a task for the ticket
+then another loop just emails me when my pr has been fully approved
+
+one loop checks the status of certain questions
+
+
+
+

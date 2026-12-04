@@ -26,14 +26,14 @@ from django.conf import settings
 from django.utils import timezone
 
 from tracker import models
-from tracker.integrations import github
+from tracker.integrations import github, linear
 from tracker.integrations.claude_runner import (
     LINEAR_WRITE_TOOLS,
     ClaudeRequest,
     ClaudeResult,
     ClaudeRunner,
 )
-from tracker.services import automations, sessions
+from tracker.services import actors, automations, linear_identifiers, sessions
 from tracker.services import pull_requests as pull_request_service
 from tracker.services import tasks as task_service
 from tracker.services import tickets as ticket_service
@@ -223,10 +223,14 @@ SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 class TriageItem:
     """One judgement about one review comment.
 
-    The fields are the ones the cron acts on, and everything else the skill reports is
-    left in the analysis file: a task is made out of the comment, the verdict behind it,
-    the plan and the confidence, and nothing here decides anything a human cannot check
-    against the conversation the ``url`` points back at.
+    The fields are the ones the cron acts on: a task is made out of the comment, the
+    verdict behind it, the plan and the confidence, and nothing here decides anything a
+    human cannot check against the conversation the ``url`` points back at.
+
+    ``raw`` is the item exactly as the skill wrote it, every field included, because
+    that is what is kept on the comment it judges (``store_judgements``): the
+    comment-triage page shows the background and the evidence too, and the skill adds
+    fields faster than this class would.
     """
 
     url: str = ""
@@ -241,6 +245,7 @@ class TriageItem:
     path: str = ""
     line: int | None = None
     author: str = ""
+    raw: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -297,9 +302,13 @@ def parse_analysis(payload) -> TriageAnalysis | None:
     raw_items = payload.get("items")
     if not isinstance(raw_items, list):
         return None
-    fields = {f.name for f in TriageItem.__dataclass_fields__.values()}
+    # ``raw`` is filled in from the item itself, never from a key the model chose to
+    # call ``raw``.
+    fields = {f.name for f in TriageItem.__dataclass_fields__.values()} - {"raw"}
     items = [
-        TriageItem(**{key: value for key, value in item.items() if key in fields})
+        TriageItem(
+            **{key: value for key, value in item.items() if key in fields}, raw=dict(item)
+        )
         for item in raw_items
         if isinstance(item, dict)
     ]
@@ -322,6 +331,92 @@ def read_analysis(session: models.Session, result: ClaudeResult) -> TriageAnalys
     except (OSError, ValueError):
         return None
     return parse_analysis(written)
+
+
+def normalised_url(url: str | None) -> str:
+    """A comment's GitHub URL in the one spelling both sides of a match agree on.
+
+    The skill copies ``html_url`` into its item, but a model copying a URL may add or
+    drop a trailing slash, and an unmatched judgement is silently lost, so that is the
+    one difference forgiven.
+    """
+    return (url or "").strip().rstrip("/")
+
+
+def store_judgements(
+    pull_request: models.PullRequest, analysis: TriageAnalysis
+) -> list[models.PRComment]:
+    """Keep each judgement on the comment it is about, verbatim.
+
+    The analysis file is named after the session, so without this the only way back
+    from a comment to what was concluded about it is to open every run's file and
+    search it. An item's ``id`` is the skill's own label ("T1", "C3"), not GitHub's, so
+    the match is on the URL, which is GitHub's ``html_url`` on both sides. An item
+    naming no stored comment is left in the file and nowhere else.
+
+    Written whether or not the analysis needs a human: "this bot comment asks for
+    nothing" is a judgement a person reading the comment still wants to see.
+    """
+    by_url = {
+        normalised_url(comment.url): comment
+        for comment in pull_request.comments.all()
+        if comment.url
+    }
+    judged: dict[int, models.PRComment] = {}
+    for item in analysis.items:
+        comment = by_url.get(normalised_url(item.url))
+        if comment is None:
+            continue
+        comment.triage = item.raw
+        judged[comment.id] = comment
+    models.PRComment.objects.bulk_update(list(judged.values()), ["triage"])
+    return list(judged.values())
+
+
+def judgements_from_files(comments) -> dict[int, dict]:
+    """What older triage runs concluded about ``comments``, read out of their files.
+
+    A comment triaged before judgements were kept on the row (``store_judgements``)
+    has its judgement only in the analysis file of the session that triaged it, which
+    is named after that session. So for each comment that names a ``triaged_by`` and
+    holds no ``triage``, that one file is read — once per session, however many of its
+    comments are asked about — and the item with the comment's URL is the answer.
+
+    Read-only on purpose: this serves a GET, and a GET that wrote the judgements back
+    would make reading the page a migration nobody asked for. The directory is not
+    created either (``triage_dir`` would): no directory simply means no file.
+
+    Keyed by the comment's row id; a comment with no file, or no item in it, is absent.
+    """
+    directory = Path(settings.CRON_WORK_DIR) / TRIAGE_DIR_NAME
+    by_session: dict[str, dict[str, dict]] = {}
+    found: dict[int, dict] = {}
+    for comment in comments:
+        session_id = comment.triaged_by_id
+        if session_id is None or comment.triage is not None or not comment.url:
+            continue
+        if session_id not in by_session:
+            by_session[session_id] = _items_by_url(directory / f"{session_id}.json")
+        item = by_session[session_id].get(normalised_url(comment.url))
+        if item is not None:
+            found[comment.id] = item
+    return found
+
+
+def _items_by_url(path: Path) -> dict[str, dict]:
+    """Every item of one analysis file, by URL; nothing for a file that is not one."""
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return {}
+    return {
+        normalised_url(item.get("url")): item
+        for item in items
+        if isinstance(item, dict) and item.get("url")
+    }
 
 
 def gate_title(pull_request: models.PullRequest) -> str:
@@ -740,6 +835,7 @@ def triage_pull_request(
         return session
     analysis = read_analysis(session, result)
     if analysis is not None:
+        store_judgements(pull_request, analysis)
         if analysis.needs_a_human:
             create_tasks(pull_request, session, analysis)
             hand_to_a_human(pull_request, session, analysis)
@@ -767,11 +863,82 @@ def cannot_triage(
     )
 
 
+def make_linear_client() -> linear.LinearClient | None:
+    """The Linear client triage asks for a ticket's PRs, or ``None`` with no key.
+
+    Triage does not need Linear — a ticket whose PRs are already linked is triaged
+    without it — so a blank ``LINEAR_API_KEY`` only means the lookup in
+    ``find_pull_requests_on_linear`` is not made, never that triage is skipped.
+    """
+    return linear.LinearClient(settings.LINEAR_API_KEY) if settings.LINEAR_API_KEY else None
+
+
+def open_pull_requests(ticket: models.Ticket) -> list[models.PullRequest]:
+    return list(ticket.pull_requests.filter(state=models.PullRequestState.OPEN))
+
+
+def find_pull_requests_on_linear(
+    run: models.CronRun,
+    ticket: models.Ticket,
+    client: github.GhClient,
+    linear_client: linear.LinearClient | None,
+) -> None:
+    """Ask Linear for the PRs of a ticket that has no open one linked here.
+
+    The PR import guesses a PR's ticket from its branch or title, and a guess can miss,
+    so a ticket whose triage is on can hold no PR at all while Linear's GitHub
+    integration knows exactly which PR is the work on it. Before triage concludes there
+    is nothing to look at, the issue's attachments are read and their PRs brought in
+    (``pull_requests.import_from_linear``), linked in the ``cron`` actor's name.
+
+    When that still leaves nothing open — Linear could not be asked, has no such
+    issue, or lists no open PR — the person who turned triage on is told why it has
+    nothing to look at, rather than the schedule ticking over in silence. The schedule
+    fires every ten minutes and the answer rarely changes in between, so the alert is a
+    standing one (``pull_requests.standing_cron_error``): one per reason, not per tick.
+
+    A ticket with no Linear identifier, or a run with no Linear key, has nobody to ask,
+    so nothing is asked and nothing is said, as before.
+    """
+    identifier = ticket.linear_identifier or linear_identifiers.identifier_in_url(
+        ticket.linear_url
+    )
+    if not identifier or linear_client is None:
+        return
+    nothing = f"Nothing to triage on {identifier}: no open pull request is linked to it"
+    try:
+        issue = linear_client.issue(identifier)
+    except linear.LinearError as error:
+        reason = f"{nothing}, and Linear could not be asked for one: {error}"
+    else:
+        if issue is None:
+            reason = f"{nothing}, and Linear has no issue {identifier}."
+        elif not issue.pull_request_urls:
+            reason = f"{nothing}, and Linear lists no pull request on the issue."
+        else:
+            pull_request_service.import_from_linear(
+                client,
+                ticket,
+                issue.pull_request_urls,
+                actors.CRON,
+                actors.CRON,
+                cron_run=run,
+            )
+            if open_pull_requests(ticket):
+                return
+            reason = (
+                f"{nothing}, and none of the pull requests Linear lists on the issue "
+                f"is open and linked to this ticket."
+            )
+    pull_request_service.standing_cron_error(ticket, reason, cron_run=run)
+
+
 def triage_ticket(
     run: models.CronRun,
     ticket: models.Ticket,
     runner: ClaudeRunner,
     client: github.GhClient,
+    linear_client: linear.LinearClient | None = None,
 ) -> tuple[list[models.Session], int]:
     """Triage each open pull request of one ticket that has a comment waiting.
 
@@ -789,8 +956,14 @@ def triage_ticket(
     paid for and concludes nothing — so a quiet ticket costs a few ``gh`` reads per PR
     and no session, however often it is looked at. A PR that cannot be looked at says why in an
     alert and the rest still get their turn.
+
+    A ticket with no open PR linked asks Linear for one first, through
+    ``linear_client`` (see ``find_pull_requests_on_linear``); without one, it has none.
     """
-    waiting = list(ticket.pull_requests.filter(state=models.PullRequestState.OPEN))
+    waiting = open_pull_requests(ticket)
+    if not waiting:
+        find_pull_requests_on_linear(run, ticket, client, linear_client)
+        waiting = open_pull_requests(ticket)
     started = []
     for index, pull_request in enumerate(waiting):
         directory = settings.REPO_DIRS.get(pull_request.repo)
@@ -844,12 +1017,15 @@ def triage_scheduled(run: models.CronRun) -> list[models.Session]:
     """
     runner = ClaudeRunner(settings.CLAUDE_BIN)
     client = github.GhClient()
+    linear_reader = make_linear_client()
     started = []
     for schedule in automations.due(models.Automation.PR_TRIAGE, timezone.now()):
         if automations.running_on_demand(schedule.ticket, models.Automation.PR_TRIAGE):
             automations.advance(schedule)
             continue
-        sessions_started, left = triage_ticket(run, schedule.ticket, runner, client)
+        sessions_started, left = triage_ticket(
+            run, schedule.ticket, runner, client, linear_reader
+        )
         started += sessions_started
         if not left:
             automations.advance(schedule)
@@ -869,7 +1045,11 @@ def triage_on_demand(run: models.CronRun) -> list[models.Session]:
     if ticket is None:
         return []
     started, left = triage_ticket(
-        run, ticket, ClaudeRunner(settings.CLAUDE_BIN), github.GhClient()
+        run,
+        ticket,
+        ClaudeRunner(settings.CLAUDE_BIN),
+        github.GhClient(),
+        make_linear_client(),
     )
     if left:
         sessions.record_allowance_spent(run, ticket=ticket, left=left, noun="pull request")

@@ -84,13 +84,23 @@ def ticket_with_pull_request(client, cron_settings, fake_processes) -> tuple[int
 def test_every_automation_can_be_run_on_demand():
     """An automation added to the enum without its step would be a button that 500s.
 
-    The ticket checks are run by the same button machinery, so they are held to it too.
-    And every automation has a place on the ticket to show its last run, the brief
-    included although it has no schedule: a button whose run the page cannot show is
-    one nobody can follow.
+    The ticket checks, the brief's sections and the custom prompt are run by the same
+    button machinery, so they are held to it too. And every automation has a place on
+    the ticket to show its last run, the brief included although it has no schedule: a
+    button whose run the page cannot show is one nobody can follow. The same goes for
+    every section.
     """
-    assert set(crons.ON_DEMAND_STEPS) == set(models.Automation) | set(models.TicketCheck)
+    assert set(crons.ON_DEMAND_STEPS) == (
+        set(models.Automation)
+        | set(models.TicketCheck)
+        | set(models.BriefSection)
+        | set(models.TicketPrompt)
+    )
     assert set(schemas.TicketAutomationRuns.model_fields) == set(models.Automation.values)
+    assert set(schemas.TicketBriefSectionRuns.model_fields) == set(
+        models.BriefSection.values
+    )
+    assert set(schemas.TicketBriefSections.model_fields) == set(models.BriefSection.values)
 
 
 def test_a_ticket_nobody_ran_anything_on_shows_no_runs_and_no_explanation(client):

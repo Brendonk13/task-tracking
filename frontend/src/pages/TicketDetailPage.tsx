@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { ExternalLink, TriangleAlert } from "lucide-react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useParams, useSearchParams } from "react-router-dom"
 import { useStatuses } from "@/api/hooks/statuses"
 import {
   useAddComment,
@@ -11,10 +11,13 @@ import {
   type TimelineEntry,
 } from "@/api/hooks/tickets"
 import { ResumeSessionButton } from "@/components/sessions/ResumeSessionButton"
+import { CommentTriageTab } from "@/components/tickets/comment-triage/CommentTriageTab"
+import { PullRequestLinks } from "@/components/tickets/PullRequestLinks"
 import { PullRequestList } from "@/components/tickets/PullRequestList"
 import { TaskList } from "@/components/tickets/TaskList"
 import { TicketAutomations } from "@/components/tickets/TicketAutomations"
 import { PriorityBadge, StatusChip } from "@/components/tickets/TicketBadges"
+import { TicketPrompt } from "@/components/tickets/TicketPrompt"
 import { TicketQuestions } from "@/components/tickets/TicketQuestions"
 import { TicketRequirements } from "@/components/tickets/TicketRequirements"
 import { TicketWorkingDirectory } from "@/components/tickets/TicketWorkingDirectory"
@@ -23,10 +26,39 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { formatRelativeTime } from "@/lib/time"
 
 const OTHER_STATUS = "__other__"
+
+/** The page's tabs; the URL names any but the first as `?tab=…`, so a link can open it. */
+const TABS = ["overview", "comments"] as const
+type Tab = (typeof TABS)[number]
+const DEFAULT_TAB: Tab = "overview"
+
+function isTab(value: string | null): value is Tab {
+  return TABS.some((tab) => tab === value)
+}
+
+/** The open tab, kept in the URL's `tab` search param; the default tab leaves it off. */
+function useTicketTab(): [Tab, (tab: string) => void] {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const param = searchParams.get("tab")
+  const tab = isTab(param) ? param : DEFAULT_TAB
+  const setTab = (next: string) => {
+    setSearchParams(
+      (previous) => {
+        const params = new URLSearchParams(previous)
+        if (next === DEFAULT_TAB || !isTab(next)) params.delete("tab")
+        else params.set("tab", next)
+        return params
+      },
+      { replace: true },
+    )
+  }
+  return [tab, setTab]
+}
 
 function TimelineItem({ entry }: { entry: TimelineEntry }) {
   const meta = (
@@ -252,6 +284,7 @@ export function TicketDetailPage() {
   const { id } = useParams()
   const ticketId = Number(id)
   const { data: ticket, isPending, isError } = useTicket(ticketId)
+  const [tab, setTab] = useTicketTab()
 
   // Name the browser tab after the ticket (e.g. "CON-2978") so open tickets are
   // easy to tell apart; fall back to the title for tickets not from Linear.
@@ -309,6 +342,7 @@ export function TicketDetailPage() {
                 <ExternalLink aria-hidden="true" className="size-3.5" />
               </a>
             )}
+            <PullRequestLinks pullRequests={ticket.pull_requests} />
             {ticket.brief !== null && (
               <a
                 href={`/api/tickets/${ticket.id}/brief`}
@@ -339,37 +373,52 @@ export function TicketDetailPage() {
         )}
       </header>
 
-      {ticket.children.length > 0 && <SubTickets items={ticket.children} />}
+      <Tabs value={tab} onValueChange={setTab} className="gap-6">
+        <TabsList aria-label="Ticket sections">
+          <TabsTrigger value="overview">Overview</TabsTrigger>
+          <TabsTrigger value="comments">Comment triage</TabsTrigger>
+        </TabsList>
 
-      <TicketRequirements ticket={ticket} />
+        <TabsContent value="overview" className="flex flex-col gap-6">
+          {ticket.children.length > 0 && <SubTickets items={ticket.children} />}
 
-      <TicketQuestions ticket={ticket} />
+          <TicketRequirements ticket={ticket} />
 
-      <TaskList ticket={ticket} />
+          <TicketQuestions ticket={ticket} />
 
-      <PullRequestList ticket={ticket} />
+          <TaskList ticket={ticket} />
 
-      <TicketAutomations ticket={ticket} />
+          <PullRequestList ticket={ticket} />
 
-      <section aria-label="Change status" className="border-t pt-3">
-        <StatusForm ticket={ticket} />
-      </section>
+          <TicketAutomations ticket={ticket} />
 
-      <section aria-labelledby="timeline-heading" className="flex flex-col gap-3">
-        <h2 id="timeline-heading" className="text-lg font-medium">
-          Timeline
-        </h2>
-        {ticket.timeline.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No activity yet.</p>
-        ) : (
-          <ol aria-label="Timeline" className="flex flex-col gap-3 border-l pl-4">
-            {ticket.timeline.map((entry) => (
-              <TimelineItem key={entry.id} entry={entry} />
-            ))}
-          </ol>
-        )}
-        <CommentForm ticketId={ticketId} />
-      </section>
+          <TicketPrompt ticket={ticket} />
+
+          <section aria-label="Change status" className="border-t pt-3">
+            <StatusForm ticket={ticket} />
+          </section>
+
+          <section aria-labelledby="timeline-heading" className="flex flex-col gap-3">
+            <h2 id="timeline-heading" className="text-lg font-medium">
+              Timeline
+            </h2>
+            {ticket.timeline.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No activity yet.</p>
+            ) : (
+              <ol aria-label="Timeline" className="flex flex-col gap-3 border-l pl-4">
+                {ticket.timeline.map((entry) => (
+                  <TimelineItem key={entry.id} entry={entry} />
+                ))}
+              </ol>
+            )}
+            <CommentForm ticketId={ticketId} />
+          </section>
+        </TabsContent>
+
+        <TabsContent value="comments">
+          <CommentTriageTab ticketId={ticketId} />
+        </TabsContent>
+      </Tabs>
     </article>
   )
 }

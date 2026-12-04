@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from tracker.integrations import github
+
 API_URL = "https://api.linear.app/graphql"
 
 # Swapped by tests; ``None`` means "httpx, use your normal transport".
@@ -33,6 +35,7 @@ ISSUE_FIELDS = """
       assignee { email }
       project { name }
       labels { nodes { name } }
+      attachments { nodes { url } }
 """
 
 # Linear's state types for the two columns this app treats specially, whatever a team
@@ -105,6 +108,9 @@ class LinearIssue:
     assignee_email: str = ""
     project: str | None = None
     labels: list[str] = field(default_factory=list)
+    # The GitHub pull requests linked on the issue, as plain PR URLs (see
+    # ``pull_request_urls_in``).
+    pull_request_urls: list[str] = field(default_factory=list)
 
     @classmethod
     def from_node(cls, node: dict) -> "LinearIssue":
@@ -126,7 +132,23 @@ class LinearIssue:
             assignee_email=assignee.get("email") or "",
             project=project.get("name"),
             labels=[label["name"] for label in labels],
+            pull_request_urls=pull_request_urls_in(node.get("attachments")),
         )
+
+
+def pull_request_urls_in(attachments: dict | None) -> list[str]:
+    """The GitHub PRs among an issue's attachments, each once, in Linear's order.
+
+    Linear's GitHub integration attaches the PR to the issue it was opened for, which
+    makes the attachment the one place that says which PR is the work on a ticket
+    without anybody having to guess it from a branch name. The same list also carries
+    Slack threads, Notion pages and GitHub issues, so only links that read as a PR
+    count. Each is normalised to the PR's plain URL, so a link to its ``/files`` tab and
+    one to the PR itself are the same PR, named once.
+    """
+    nodes = (attachments or {}).get("nodes") or []
+    found = (github.pr_in_url(node.get("url")) for node in nodes if isinstance(node, dict))
+    return list(dict.fromkeys(github.pr_url(*pr) for pr in found if pr is not None))
 
 
 class LinearClient:

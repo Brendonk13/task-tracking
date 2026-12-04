@@ -39,6 +39,15 @@ type Question = components["schemas"]["Question"]
 type QuestionAnswer = components["schemas"]["QuestionAnswer"]
 type QuestionIn = components["schemas"]["QuestionIn"]
 type TicketCheck = components["schemas"]["TicketCheck"]
+type BriefSection = components["schemas"]["BriefSection"]
+type PromptRun = components["schemas"]["PromptRun"]
+type TicketPromptIn = components["schemas"]["TicketPromptIn"]
+type TicketCommentTriage = components["schemas"]["TicketCommentTriage"]
+type TriagePullRequest = components["schemas"]["TriagePullRequest"]
+type TriageComment = components["schemas"]["TriageComment"]
+type CommentTriageJudgement = components["schemas"]["CommentTriageJudgement"]
+type CommentFixOut = components["schemas"]["CommentFixOut"]
+type CommentFixIn = components["schemas"]["CommentFixIn"]
 
 /** The ten built-in statuses, in the canonical order `GET /api/statuses` returns them. */
 export const BUILT_IN_STATUSES: StatusItem[] = [
@@ -190,6 +199,19 @@ export function makeTicketDetail(overrides: Partial<TicketDetail> = {}): TicketD
     requirements = [],
     questions = [],
     check_runs = { requirements: null, questions: null },
+    brief_section_runs = {
+      brief_background: null,
+      brief_bug_report: null,
+      brief_api_calls: null,
+      brief_next_steps: null,
+    },
+    brief_sections = {
+      brief_background: null,
+      brief_bug_report: null,
+      brief_api_calls: null,
+      brief_next_steps: null,
+    },
+    prompt_runs = [],
     ...listOverrides
   } = overrides
   return {
@@ -207,6 +229,9 @@ export function makeTicketDetail(overrides: Partial<TicketDetail> = {}): TicketD
     requirements,
     questions,
     check_runs,
+    brief_section_runs,
+    brief_sections,
+    prompt_runs,
   }
 }
 
@@ -303,6 +328,15 @@ export function makeAutomationRun(overrides: Partial<AutomationRun> = {}): Autom
   }
 }
 
+/**
+ * Builds a `PromptRun`: an `AutomationRun` for a custom prompt, with what was typed. Defaults to
+ * one in flight with no session yet, like `makeAutomationRun`.
+ */
+export function makePromptRun(overrides: Partial<PromptRun> = {}): PromptRun {
+  const { prompt = "Fix the lint.", sessions = [], ...runOverrides } = overrides
+  return { ...makeAutomationRun(runOverrides), prompt, sessions }
+}
+
 /** What each schedule is called in a timeline sentence, the way the backend words it. */
 const AUTOMATION_SENTENCE_LABEL: Record<keyof TicketAutomations, string> = {
   pr_triage: "PR comment triage",
@@ -332,9 +366,12 @@ export function statefulTicketDetail(
   initial: TicketDetail,
   {
     refuseRun = () => undefined,
+    refusePrompt = () => undefined,
     nextRuns,
     answerCron = () => undefined,
   }: {
+    /** A reason to answer `POST .../prompts` with a 400 instead of a run. */
+    refusePrompt?: (prompt: string) => string | undefined
     /** A reason to answer `POST .../automations/:automation/run` with a 400 instead of a run. */
     refuseRun?: (automation: Automation) => string | undefined
     /**
@@ -366,6 +403,8 @@ export function statefulTicketDetail(
     return { ...current, automations }
   }
   const checkRunRequests: TicketCheck[] = []
+  const briefSectionRequests: BriefSection[] = []
+  const promptRequests: TicketPromptIn[] = []
   const itemRunRequests: { check: TicketCheck; itemId: number }[] = []
   const requirementRequests: RequirementIn[] = []
   const questionRequests: QuestionIn[] = []
@@ -599,6 +638,37 @@ export function statefulTicketDetail(
       }
       return HttpResponse.json(detail, { status: 202 })
     }),
+    http.post(`/api/tickets/${initial.id}/brief-sections/:section/run`, ({ params }) => {
+      const section = params.section as BriefSection
+      briefSectionRequests.push(section)
+      // Refused in the backend's words for a ticket Linear never knew.
+      if (detail.linear_identifier === null) {
+        return HttpResponse.json(
+          { detail: "This ticket has no Linear issue to write a brief section about." },
+          { status: 400 },
+        )
+      }
+      // Joined with 200 when one is already going, else started and answered 202 — as a run.
+      if (detail.brief_section_runs[section]?.status === "running") return HttpResponse.json(detail)
+      detail = {
+        ...detail,
+        brief_section_runs: {
+          ...detail.brief_section_runs,
+          [section]: makeAutomationRun({ started_at: nextCreatedAt() }),
+        },
+      }
+      return HttpResponse.json(detail, { status: 202 })
+    }),
+    http.post(`/api/tickets/${initial.id}/prompts`, async ({ request }) => {
+      const body = (await request.json()) as TicketPromptIn
+      promptRequests.push(body)
+      const refused = refusePrompt(body.prompt)
+      if (refused !== undefined) return HttpResponse.json({ detail: refused }, { status: 400 })
+      // Never joined: every prompt is a new run, listed first.
+      const run = makePromptRun({ prompt: body.prompt, started_at: nextCreatedAt() })
+      detail = { ...detail, prompt_runs: [run, ...detail.prompt_runs] }
+      return HttpResponse.json(detail, { status: 202 })
+    }),
     http.post(`/api/tickets/${initial.id}/requirements`, async ({ request }) => {
       const body = (await request.json()) as RequirementIn
       requirementRequests.push(body)
@@ -779,6 +849,42 @@ export function statefulTicketDetail(
           ...detail.check_runs,
           [check]: { ...run, status: "finished", finished_at: nextCreatedAt(), ...patch },
         },
+      }
+    },
+    /** The section named by every `POST .../brief-sections/:section/run` seen, in order. */
+    briefSectionRequests,
+    /**
+     * Plays the worker ending the `section` run in flight, as `finishRun` does; `ticketPatch` is
+     * what it wrote (typically `brief_sections`).
+     */
+    finishBriefSection(
+      section: BriefSection,
+      patch: Partial<AutomationRun> = {},
+      ticketPatch: Partial<TicketDetail> = {},
+    ) {
+      const run = detail.brief_section_runs[section]
+      if (run === null) throw new Error(`no ${section} run to finish`)
+      detail = {
+        ...detail,
+        ...ticketPatch,
+        brief_section_runs: {
+          ...detail.brief_section_runs,
+          [section]: { ...run, status: "finished", finished_at: nextCreatedAt(), ...patch },
+        },
+      }
+    },
+    /** Parsed bodies of every `POST .../prompts` seen, in order. */
+    promptRequests,
+    /** Plays the worker ending the newest prompt run, with `patch` saying how (and its sessions). */
+    finishNewestPrompt(patch: Partial<PromptRun> = {}) {
+      const [newest, ...rest] = detail.prompt_runs
+      if (newest === undefined) throw new Error("no prompt run to finish")
+      detail = {
+        ...detail,
+        prompt_runs: [
+          { ...newest, status: "finished", finished_at: nextCreatedAt(), ...patch },
+          ...rest,
+        ],
       }
     },
     /** Parsed bodies of every `POST .../comments` seen, in order. */
@@ -1409,5 +1515,192 @@ export function statefulGlobalAutomations(
       })
     },
     current: () => rows,
+  }
+}
+
+/** A hunk the way GitHub hands one over: header, then lines marked ` `, `+` or `-`. */
+export const DIFF_HUNK = [
+  "@@ -10,4 +10,5 @@ def handler(request):",
+  "     user = request.user",
+  "-    data = load(user)",
+  "+    data = load(user, strict=True)",
+  "+    log(data)",
+  "     return data",
+].join("\n")
+
+/**
+ * Builds a `CommentTriageJudgement`: a valid comment that needs a code change, with a two-step
+ * plan, no background, evidence or suggested reply. Override what the test is about.
+ */
+export function makeCommentTriageJudgement(
+  overrides: Partial<CommentTriageJudgement> = {},
+): CommentTriageJudgement {
+  return {
+    verdict: "valid",
+    verdict_reason: "The loader ignores strict mode.",
+    needs_code_change: true,
+    plan: ["Pass strict=True to load", "Add a test"],
+    confidence: 80,
+    confidence_reason: "The call site is the only one.",
+    background: "",
+    suggested_comment: "",
+    evidence: [],
+    session_id: "sess-triage-1",
+    session_name: "keen-lynx",
+    triaged_at: "2026-09-13T11:00:00Z",
+    ...overrides,
+  }
+}
+
+let nextCommentFixId = 1
+
+/** Builds a `CommentFixOut`; defaults to one still running on opus, with no session yet. */
+export function makeCommentFix(overrides: Partial<CommentFixOut> = {}): CommentFixOut {
+  const id = overrides.id ?? nextCommentFixId++
+  return {
+    id,
+    run_id: id,
+    status: "running",
+    model: "opus",
+    commit_sha: "",
+    reply_url: "",
+    note: "",
+    session: null,
+    problems: [],
+    created_at: "2026-09-13T12:00:00Z",
+    updated_at: "2026-09-13T12:00:00Z",
+    ...overrides,
+  }
+}
+
+let nextTriageCommentId = 1
+
+/**
+ * Builds a `TriageComment`: an unanswered inline comment by a reviewer on `api/views.py:13`,
+ * with `DIFF_HUNK`, no replies, not triaged and never fixed; ids auto-increment per test file.
+ */
+export function makeTriageComment(overrides: Partial<TriageComment> = {}): TriageComment {
+  const id = overrides.id ?? nextTriageCommentId++
+  return {
+    id,
+    github_id: 9000 + id,
+    kind: "review_comment",
+    author: "reviewer",
+    is_bot: false,
+    body: `Comment ${id}`,
+    path: "api/views.py",
+    line: 13,
+    url: `https://github.com/mosaic-avantos/avantos/pull/12#discussion_r${9000 + id}`,
+    diff_hunk: DIFF_HUNK,
+    answered: false,
+    replies: [],
+    triage: null,
+    fix: null,
+    ...overrides,
+  }
+}
+
+/** Builds a `TriagePullRequest`: open PR #`number` with no comments. */
+export function makeTriagePullRequest(
+  overrides: Partial<TriagePullRequest> & { id: number; number: number },
+): TriagePullRequest {
+  return {
+    repo: "mosaic-avantos/avantos",
+    url: `https://github.com/mosaic-avantos/avantos/pull/${overrides.number}`,
+    title: `Pull request ${overrides.number}`,
+    branch: `brendonkeirle/con-${overrides.number}`,
+    state: "open",
+    comments: [],
+    ...overrides,
+  }
+}
+
+/**
+ * Builds a `TicketCommentTriage`: no pull requests, three models with opus the default, a
+ * working directory, and no fix running.
+ */
+export function makeCommentTriage(overrides: Partial<TicketCommentTriage> = {}): TicketCommentTriage {
+  return {
+    github_user: "Brendonk13",
+    models: ["opus", "sonnet", "haiku"],
+    default_model: "opus",
+    working_directory: "/home/dev/worktrees/3_lint",
+    fix_running: false,
+    pull_requests: [],
+    ...overrides,
+  }
+}
+
+/** MSW handler for `GET /api/tickets/:id/comment-triage`; defaults to a ticket with no PRs. */
+export function commentTriageHandler(ticketId: number, body: TicketCommentTriage = makeCommentTriage()) {
+  return http.get(`/api/tickets/${ticketId}/comment-triage`, () => HttpResponse.json(body))
+}
+
+/**
+ * Stateful handlers for one ticket's comment triage tab: the GET, `POST .../comment-fixes`
+ * and `POST .../comment-triage/refresh`. A fix request is recorded and, unless `refuseFix`
+ * gives a `{status, detail}` to answer with instead, marks each named comment's fix
+ * `running` with the chosen model and sets `fix_running`, answering 202 with the tab. A
+ * refresh answers with the tab, or with `refuseRefresh`'s 502.
+ *
+ * Usage: `const triage = statefulCommentTriage(7, makeCommentTriage({...})); server.use(...triage.handlers)`.
+ */
+export function statefulCommentTriage(
+  ticketId: number,
+  initial: TicketCommentTriage,
+  {
+    refuseFix = () => undefined,
+    refuseRefresh = () => undefined,
+  }: {
+    refuseFix?: (body: CommentFixIn) => { status: number; detail: string } | undefined
+    refuseRefresh?: () => string | undefined
+  } = {},
+) {
+  let triage = initial
+  const fixRequests: CommentFixIn[] = []
+  let refreshes = 0
+
+  const handlers = [
+    http.get(`/api/tickets/${ticketId}/comment-triage`, () => HttpResponse.json(triage)),
+    http.post(`/api/tickets/${ticketId}/comment-triage/refresh`, () => {
+      refreshes += 1
+      const detail = refuseRefresh()
+      if (detail !== undefined) return HttpResponse.json({ detail }, { status: 502 })
+      return HttpResponse.json(triage)
+    }),
+    http.post(`/api/tickets/${ticketId}/comment-fixes`, async ({ request }) => {
+      const body = (await request.json()) as CommentFixIn
+      fixRequests.push(body)
+      const refused = refuseFix(body)
+      if (refused !== undefined) {
+        return HttpResponse.json({ detail: refused.detail }, { status: refused.status })
+      }
+      triage = {
+        ...triage,
+        fix_running: true,
+        pull_requests: triage.pull_requests.map((pr) => ({
+          ...pr,
+          comments: pr.comments.map((comment) =>
+            body.comment_ids.includes(comment.id)
+              ? { ...comment, fix: makeCommentFix({ model: body.model }) }
+              : comment,
+          ),
+        })),
+      }
+      return HttpResponse.json(triage, { status: 202 })
+    }),
+  ]
+
+  return {
+    handlers,
+    /** Parsed bodies of every `POST .../comment-fixes` seen, in order. */
+    fixRequests,
+    /** How many `POST .../comment-triage/refresh` were seen. */
+    refreshCount: () => refreshes,
+    /** Replaces what the "server" has, the way GitHub or a finished fix would change it. */
+    set(next: TicketCommentTriage) {
+      triage = next
+    },
+    current: () => triage,
   }
 }

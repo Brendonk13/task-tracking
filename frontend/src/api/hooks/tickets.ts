@@ -43,17 +43,20 @@ export const ticketDetailQueryKey = (id: number) => ["tickets", "detail", id] as
 const AUTOMATION_RUN_POLL_MS = 5000
 
 /**
- * Whether anything a person ran on this ticket by hand is still running: an automation, or a
- * requirements or questions check, which go through the same on-demand machinery.
+ * Whether anything a person ran on this ticket by hand is still running: an automation, a
+ * requirements or questions check, a section of the brief, or a custom prompt, which all go
+ * through the same on-demand machinery.
  */
 export function hasAutomationRunInFlight(ticket: TicketDetail | undefined): boolean {
   if (ticket === undefined) return false
   return [
     ...Object.values(ticket.automation_runs),
     ...Object.values(ticket.check_runs),
+    ...Object.values(ticket.brief_section_runs),
     // A run asked about one requirement or question is shown on that row.
     ...ticket.requirements.map((requirement) => requirement.last_run),
     ...ticket.questions.map((question) => question.last_run),
+    ...ticket.prompt_runs,
   ].some((run) => run?.status === "running")
 }
 
@@ -214,6 +217,54 @@ export function useRunTicketAutomation(id: number) {
         params: { path: { ticket_id: id, automation } },
       })
       return unwrap(response, errorDetail(response.error) ?? "Could not start the run.")
+    },
+    onSuccess: (detail) => {
+      queryClient.setQueryData(ticketDetailQueryKey(id), detail)
+    },
+  })
+}
+
+export type BriefSection = components["schemas"]["BriefSection"]
+
+/**
+ * Writes one tab of the ticket's brief now, in a session of its own. It behaves as
+ * `useRunTicketAutomation` does: the answer is the ticket, with `brief_section_runs` showing the
+ * run in flight (or the one already going, which a second press joins), and a ticket with no
+ * Linear issue rejects with the backend's own sentence.
+ */
+export function useRunBriefSection(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (section: BriefSection): Promise<TicketDetail> => {
+      const response = await api.POST("/api/tickets/{ticket_id}/brief-sections/{section}/run", {
+        params: { path: { ticket_id: id, section } },
+      })
+      return unwrap(response, errorDetail(response.error) ?? "Could not start the run.")
+    },
+    onSuccess: (detail) => {
+      queryClient.setQueryData(ticketDetailQueryKey(id), detail)
+    },
+  })
+}
+
+export type PromptRun = components["schemas"]["PromptRun"]
+export type TicketPromptIn = components["schemas"]["TicketPromptIn"]
+
+/**
+ * Starts a Claude Code session on the ticket with what a person typed, in the ticket's own
+ * working directory. Nothing is joined: every press is a new run, listed first in the answer's
+ * `prompt_runs`. A blank prompt, or a ticket with no working directory, rejects with the
+ * backend's own sentence.
+ */
+export function useStartTicketPrompt(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (prompt: string): Promise<TicketDetail> => {
+      const response = await api.POST("/api/tickets/{ticket_id}/prompts", {
+        params: { path: { ticket_id: id } },
+        body: { prompt } satisfies TicketPromptIn,
+      })
+      return unwrap(response, errorDetail(response.error) ?? "Could not start the session.")
     },
     onSuccess: (detail) => {
       queryClient.setQueryData(ticketDetailQueryKey(id), detail)

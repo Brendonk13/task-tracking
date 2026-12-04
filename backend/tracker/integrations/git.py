@@ -1,10 +1,12 @@
-"""The few ``git`` questions and chores the nightly rebase does itself, outside a session.
+"""The few ``git`` questions and chores this app asks itself, outside a session.
 
 Whether a pull request needs rebasing at all is a fact ``git`` can answer for nothing,
 so it is asked here rather than of a paid session: fetch ``main`` and the PR's branch,
 and ask whether ``main`` is already an ancestor of the branch. Only a branch that is
 behind gets a session, and it gets one in a worktree of its own, made and removed here,
-so the checkout a person is standing in is never moved.
+so the checkout a person is standing in is never moved. A comment fix asks one thing of
+a checkout before a session may commit in it: which branch it is on
+(``current_branch``).
 
 Every call goes through ``processes.run`` (PLAN crons §3, S3), so a test sees the real
 argv while no ``git`` is started, and every call has a timeout: the cron is unattended,
@@ -124,3 +126,14 @@ def remove_worktree(repo_dir: str, path: Path) -> None:
         pass
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def current_branch(repo_dir: str) -> str:
+    """The branch checked out in ``repo_dir``, or ``HEAD`` when it is detached.
+
+    Asked before a session is let commit and push in a person's checkout: a fix made
+    on whatever branch the checkout happens to be standing on would be pushed to the
+    wrong pull request, or to none. Anything but a clean answer — not a repository, no
+    ``git`` — is a ``GitError`` in git's own words.
+    """
+    return _checked(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")

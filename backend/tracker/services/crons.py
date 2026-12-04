@@ -24,8 +24,12 @@ from django.utils import timezone
 from tracker import models
 from tracker.integrations import github, linear, processes
 from tracker.services import (
+    actors,
     automations,
+    brief_sections,
     briefs,
+    comment_fixes,
+    custom_prompts,
     diff_explanations,
     global_automations,
     linear_import,
@@ -44,12 +48,15 @@ def start_run(
     ticket: models.Ticket | None = None,
     automation: models.Automation | str | None = None,
     target_id: int | None = None,
+    prompt: str = "",
+    model: str | None = None,
 ) -> models.CronRun:
     """Record a run as ``running`` before any work happens, so a crash is still visible.
 
     ``ticket`` and ``automation`` are what an ``on_demand`` run was asked for; the
     other kinds leave both out. ``target_id`` narrows a ``TicketCheck`` run to one
-    requirement or question.
+    requirement or question, ``prompt`` is what a person typed for a custom prompt,
+    and ``model`` is the one a person chose for a comment fix.
     """
     return models.CronRun.objects.create(
         trigger=trigger,
@@ -58,6 +65,8 @@ def start_run(
         ticket=ticket,
         automation=automation,
         target_id=target_id,
+        prompt=prompt,
+        model=model,
     )
 
 
@@ -150,6 +159,8 @@ EXPLAIN_DIFFS = "explain pull request diffs"
 CHECK_REQUIREMENTS = "check requirements"
 ASK_QUESTIONS = "ask questions"
 REBASE_PRS = "rebase pull requests"
+RUN_PROMPT = "run a custom prompt"
+FIX_COMMENTS = "fix review comments"
 
 STEP_SETTINGS = {
     IMPORT_TICKETS: ("LINEAR_API_KEY", "LINEAR_ASSIGNEE_EMAIL"),
@@ -160,6 +171,12 @@ STEP_SETTINGS = {
     CHECK_REQUIREMENTS: ("CLAUDE_BIN", "REPO_DIRS"),
     ASK_QUESTIONS: ("CLAUDE_BIN", "REPO_DIRS"),
     REBASE_PRS: ("GITHUB_USER", "GITHUB_REPOS", "REPO_DIRS", "CLAUDE_BIN", "CRON_WORK_DIR"),
+    # Runs only in the ticket's own checkout, never in a configured one, so it needs no
+    # REPO_DIRS: a ticket without a working directory is refused before a run exists.
+    RUN_PROMPT: ("CLAUDE_BIN",),
+    # The ticket's own checkout too, for the same reason. GITHUB_USER because the run
+    # replies on GitHub as that user, and the tab tells their own comments apart by it.
+    FIX_COMMENTS: ("CLAUDE_BIN", "GITHUB_USER"),
 }
 
 REPO_DIRS_SETTING = "REPO_DIRS"
@@ -260,14 +277,24 @@ def check_new_tickets(run: models.CronRun) -> list[models.Ticket]:
     Every import reads the same issues again, so the rules for an issue already
     tracked, or raised by hand first, matter every time; they live in
     ``linear_import.Importer`` because the import by URL keeps them too.
+
+    The PRs Linear lists on each issue come in with it, whatever became of the ticket
+    — imported, adopted or already here — so importing again picks up a PR opened
+    since. That asks ``gh`` about each PR by name, which needs nothing the PR step's
+    settings guard, so it is not held back when ``GITHUB_USER`` or ``GITHUB_REPOS`` are
+    blank. The links are the import's own doing, so they are the ``cron`` actor's.
     """
     client = linear.LinearClient(settings.LINEAR_API_KEY)
     issues = client.assigned_open_issues(settings.LINEAR_ASSIGNEE_EMAIL)
 
     importer = linear_import.Importer()
+    gh_client = github.GhClient()
     imported = []
     for issue in issues:
         outcome, ticket_id = importer.import_issue(issue)
+        linear_import.import_pull_requests(
+            gh_client, issue, ticket_id, actors.RESERVED_ACTORS[actors.CRON], cron_run=run
+        )
         if outcome == linear_import.IMPORTED:
             imported.append(ticket_id)
     return list(models.Ticket.objects.filter(id__in=imported))
@@ -276,10 +303,8 @@ def check_new_tickets(run: models.CronRun) -> list[models.Ticket]:
 def check_new_prs(run: models.CronRun) -> list[models.PullRequest]:
     """Import the open pull requests the configured user has in the watched repos.
 
-    A pull request belongs to GitHub, not to this app, so the row is a cache: every
-    import overwrites what GitHub currently says about it, keyed by the identity GitHub
-    itself uses, ``(repo, number)``. Nothing a human put on the row is touched, since
-    the values written here are exactly the ones ``gh`` printed.
+    A pull request belongs to GitHub, not to this app, so the row is a cache that every
+    import overwrites with what GitHub currently says (``pull_requests.upsert``).
 
     Only the user's own open PRs are asked for. This app watches one person's work, and
     a repo that busy would otherwise answer with everybody's.
@@ -290,20 +315,7 @@ def check_new_prs(run: models.CronRun) -> list[models.PullRequest]:
         still_open = []
         for pull_request in client.open_prs(repo, settings.GITHUB_USER):
             still_open.append(pull_request.number)
-            row, _created = models.PullRequest.objects.update_or_create(
-                repo=repo,
-                number=pull_request.number,
-                defaults={
-                    "url": pull_request.url,
-                    "title": pull_request.title,
-                    "body": pull_request.body,
-                    "branch": pull_request.branch,
-                    "head_sha": pull_request.head_sha,
-                    "state": pull_request.state,
-                    "author": pull_request.author,
-                    "last_pushed_at": pull_request.last_pushed_at,
-                },
-            )
+            row = pull_requests.upsert(repo, pull_request)
             # The conversation is read with the PR: what the reviewers asked for is
             # the reason this app watches pull requests at all.
             pull_requests.store_comments(client, row)
@@ -343,6 +355,8 @@ STEP_NOUNS = {
     CHECK_REQUIREMENTS: "requirement",
     ASK_QUESTIONS: "answer",
     REBASE_PRS: "pull request",
+    RUN_PROMPT: "session",
+    FIX_COMMENTS: "session",
 }
 
 # What an import does, in the order it runs.
@@ -376,6 +390,15 @@ ON_DEMAND_STEPS = {
     models.Automation.EXPLAIN_DIFF: (EXPLAIN_DIFFS, diff_explanations.explain_on_demand),
     models.TicketCheck.REQUIREMENTS: (CHECK_REQUIREMENTS, ticket_checks.check_requirements),
     models.TicketCheck.QUESTIONS: (ASK_QUESTIONS, ticket_checks.ask_questions),
+    # One tab of a brief is a brief's worth of work and settings, so each section goes
+    # by the brief's step: the same settings, the same checkout, the same alert wording.
+    # The one function reads which section from the run.
+    **{
+        section: (WRITE_BRIEFS, brief_sections.section_on_demand)
+        for section in models.BriefSection
+    },
+    models.TicketPrompt.CUSTOM_PROMPT: (RUN_PROMPT, custom_prompts.prompt_on_demand),
+    models.TicketPrompt.FIX_COMMENTS: (FIX_COMMENTS, comment_fixes.fix_on_demand),
 }
 
 

@@ -9,6 +9,9 @@ class SessionPurpose(models.TextChoices):
     REQUIREMENTS_CHECK = "requirements_check"
     TICKET_QUESTIONS = "ticket_questions"
     PR_REBASE = "pr_rebase"
+    BRIEF_SECTION = "brief_section"
+    CUSTOM_PROMPT = "custom_prompt"
+    COMMENT_FIX = "comment_fix"
 
 
 class SessionStatus(models.TextChoices):
@@ -118,6 +121,49 @@ class TicketCheck(models.TextChoices):
 
     REQUIREMENTS = "requirements"
     QUESTIONS = "questions"
+
+
+class BriefSection(models.TextChoices):
+    """One tab of a ticket brief, written by a session of its own.
+
+    A full brief is the most expensive thing this app asks for, and a person who only
+    wants the next steps, or only the API calls, should not wait for — nor pay for —
+    the other tabs. Each value is its own on-demand job: single flight per ticket and
+    section, read back beside its own button, and stored as its own pair of files
+    (``TicketBriefSection``) so writing one never replaces the full brief.
+
+    The label is what the skill is asked for by name ("only give me the Bug report").
+    """
+
+    BACKGROUND = "brief_background", "Background"
+    BUG_REPORT = "brief_bug_report", "Bug report"
+    API_CALLS = "brief_api_calls", "API calls"
+    NEXT_STEPS = "brief_next_steps", "Next steps"
+
+
+class TicketPrompt(models.TextChoices):
+    """A write-capable session a person starts in the ticket's own checkout.
+
+    Neither is an ``Automation``: no clock runs them, and both may edit, commit and
+    push, which is why both run only in ``Ticket.working_directory``.
+
+    ``custom_prompt`` is started with whatever a person typed, and is not single
+    flight: two prompts are two requests, so each press records a run of its own
+    (``on_demand.start_prompt``). The words themselves are kept on the run
+    (``CronRun.prompt``).
+
+    ``fix_comments`` fixes the review comments a person picked on one of the ticket's
+    pull requests (``services.comment_fixes``), one commit each, then pushes and
+    replies on GitHub. It *is* single flight per ticket: it commits in the ticket's
+    checkout on the PR's branch, and two sessions committing in one working tree at
+    once would interleave their staging and push each other's half-made work. The
+    ``one_running_on_demand_run_per_ticket_automation`` constraint holds it to that,
+    since it leaves out only ``custom_prompt``. Which comments a run is about is kept
+    on its ``CommentFix`` rows.
+    """
+
+    CUSTOM_PROMPT = "custom_prompt"
+    FIX_COMMENTS = "fix_comments"
 
 
 class Ticket(models.Model):
@@ -504,7 +550,12 @@ class CronRun(models.Model):
     )
     automation = models.CharField(
         max_length=20,
-        choices=[*Automation.choices, *TicketCheck.choices],
+        choices=[
+            *Automation.choices,
+            *TicketCheck.choices,
+            *BriefSection.choices,
+            *TicketPrompt.choices,
+        ],
         null=True,
         blank=True,
     )
@@ -513,6 +564,13 @@ class CronRun(models.Model):
     # foreign key: the row may be removed while its run is in flight, and the run's
     # history should outlive it.
     target_id = models.PositiveIntegerField(null=True, blank=True)
+    # What a person typed, for a ``custom_prompt`` run; blank on every other run. Kept
+    # verbatim on the run because it is the run's whole instruction, and the ticket
+    # page lists past prompts beside the sessions they started.
+    prompt = models.TextField(default="", blank=True)
+    # The model a person chose for the run's session (a ``fix_comments`` run); null on
+    # every run whose session's model is fixed by the code that starts it.
+    model = models.CharField(max_length=50, null=True, blank=True)
     started_at = models.DateTimeField(auto_now_add=True)
     created_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
@@ -543,13 +601,17 @@ class CronRun(models.Model):
             # neither waits for nor joins the run that asks them all. Two constraints
             # rather than one over all three columns because a unique index treats
             # every null as distinct, which would let whole-list runs stack up.
+            # A custom prompt is left out: two prompts are two different requests,
+            # so a second one must start, not join the first. A comment fix is held
+            # to it: it commits in the ticket's one checkout.
             models.UniqueConstraint(
                 fields=["ticket", "automation"],
                 condition=models.Q(
                     status=CronRunStatus.RUNNING,
                     kind=CronRunKind.ON_DEMAND,
                     target_id__isnull=True,
-                ),
+                )
+                & ~models.Q(automation=TicketPrompt.CUSTOM_PROMPT),
                 name="one_running_on_demand_run_per_ticket_automation",
             ),
             models.UniqueConstraint(
@@ -627,6 +689,41 @@ class TicketBrief(models.Model):
         Session, null=True, blank=True, on_delete=models.SET_NULL, related_name="briefs"
     )
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class TicketBriefSection(models.Model):
+    """Where one tab of a ticket's brief landed on disk, written by a session of its own.
+
+    Kept apart from ``TicketBrief`` because the two are different documents: a section
+    written today must not replace the full brief a person may still be reading, nor
+    the other way round. One per ticket and section, because a later run of the same
+    section describes it again and replaces what it said.
+    """
+
+    ticket = models.ForeignKey(
+        Ticket, on_delete=models.CASCADE, related_name="brief_sections"
+    )
+    section = models.CharField(max_length=20, choices=BriefSection.choices)
+    md_path = models.TextField()
+    html_path = models.TextField()
+    # The run that produced it, kept so a reader can resume the transcript behind it;
+    # null once that session row is gone.
+    session = models.ForeignKey(
+        Session,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="brief_sections",
+    )
+    # When it was last written: a rerun replaces the row in place, so this moves.
+    created_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["ticket", "section"], name="one_brief_section_per_ticket"
+            )
+        ]
 
 
 class PullRequestState(models.TextChoices):
@@ -834,6 +931,10 @@ class PRComment(models.Model):
     path = models.TextField(blank=True, default="")
     line = models.IntegerField(null=True, blank=True)
     url = models.TextField(blank=True, default="")
+    # The few lines of the diff an inline comment hangs off, as GitHub quotes them;
+    # blank on the two flat feeds. Kept because a comment like "this can be nil" means
+    # nothing without the code it is about, and the line may have moved since.
+    diff_hunk = models.TextField(blank=True, default="")
     # The session that triaged it; null until one has.
     triaged_by = models.ForeignKey(
         Session,
@@ -843,6 +944,11 @@ class PRComment(models.Model):
         related_name="triaged_comments",
     )
     triaged_at = models.DateTimeField(null=True, blank=True)
+    # What the ``triaged_by`` session concluded about this comment: the triage skill's
+    # item for it, verbatim (``triage.store_judgements``). Null for a comment nobody
+    # judged, and for one judged before judgements were kept here, whose item is only
+    # in that run's analysis file.
+    triage = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -853,3 +959,50 @@ class PRComment(models.Model):
         ]
         # Oldest first: a conversation reads in the order it was written.
         ordering = ["id"]
+
+
+class CommentFixStatus(models.TextChoices):
+    """Where one comment stands in one fix run.
+
+    ``running`` until the run's session reports. ``fixed`` has a commit pushed and,
+    normally, a reply on GitHub naming it. ``skipped`` is the session deciding no
+    change was warranted, which is an answer, not a failure: it left no commit and no
+    reply. ``failed`` is everything else — the session died, the push was refused, the
+    checkout was on the wrong branch — and ``note`` says which.
+    """
+
+    RUNNING = "running"
+    FIXED = "fixed"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+class CommentFix(models.Model):
+    """One review comment a fix run was asked to address, and what became of it.
+
+    A ``fix_comments`` run is about several comments at once, and each comes out
+    differently, so the outcome is kept per comment rather than on the run. Rows are
+    only ever added: the newest fix on a comment is its standing, and an older one is
+    the history of earlier attempts.
+    """
+
+    run = models.ForeignKey(CronRun, on_delete=models.CASCADE, related_name="comment_fixes")
+    comment = models.ForeignKey(PRComment, on_delete=models.CASCADE, related_name="fixes")
+    status = models.CharField(
+        max_length=20, choices=CommentFixStatus.choices, default=CommentFixStatus.RUNNING
+    )
+    # The full id of the commit that fixed it; blank unless ``fixed``.
+    commit_sha = models.CharField(max_length=64, blank=True, default="")
+    # The reply the session left on GitHub naming the commit; blank when it left none.
+    reply_url = models.TextField(blank=True, default="")
+    # What the session said about this comment, or why the fix failed.
+    note = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["run", "comment"], name="one_fix_per_run_comment")
+        ]
+        # Newest first: the first row is the comment's standing.
+        ordering = ["-created_at", "-id"]
